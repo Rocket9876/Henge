@@ -52,13 +52,42 @@ Then a Henge folder in the Mac's home folder is the same folder as Files › Hen
 
 ## Known limits
 
-- Signing in to an Apple Account inside macOS fails with a verification error.
+- Signing in to an Apple Account inside macOS fails with a verification error (diagnosed in [this fork](#this-fork-guest-identity--field-tuning): the guest cannot obtain a Basic Attestation Identity).
 - Graphics are tested on macOS's own apps, Chrome, Firefox, VS Code and Discord. Other apps may draw wrongly.
 - On macOS Sonoma, switching to a dynamic wallpaper (such as Sonoma) can stop the screen updating; opening any app brings it back. On Ventura, the Calendar icon in the Dock is missing its date.
 - For the first few minutes after you log in, macOS is busy starting up in the background, so apps open more slowly.
 - Only one Mac can start per launch. Quit Henge and open it again to start another, and to start one again after restarting or shutting down macOS.
 - iPadOS keeps some keyboard shortcuts for itself, such as Command-Tab.
 - It's emulation, so it runs slower than a real Mac.
+
+## This fork: guest identity & field tuning
+
+Branch `feat/guest-identity` — a build used in the field on an iPad (iPad15,5, iPadOS 27.2.1) through LiveContainer with JIT. What it adds and what it learned on top of upstream `main`:
+
+### Guest identity (`dt_fixup`)
+
+- `vmm-present` is zeroed in the device tree, so the guest reports `kern.hv_vmm_present=0` like real hardware. XNU reads the property with `IODTGetDefault` (`bsd/kern/hvg_sysctl.h`); Apple's sign-in and attestation chain reads a 1 as "this is a VM" and refuses the Apple ID.
+- The VM's SKU stamps — product-type (`VirtualMac2,1`), sub-type, model-number and product-description strings — are rewritten in place to the machine's identity from `machines.json` (`productName`, `modelID`, `socName`, `mac`, `serial`). `system_profiler`, `ioreg` and `sysctl` then report a real Mac.
+- The patch is idempotent and re-applies if iBoot puts a value back. The scan thread stops after 120 s; `device tree: giving up after 120 s (N rewritten)` in the log is the normal end of a successful patch, not an error.
+- Serial choice: use the serial of hardware you own (here: the host device's own serial, read from the device). Apple serials are globally unique per device, so it cannot belong to someone else's Mac, and there is no ownership conflict.
+- Guest RAM: when the device cannot hand out the requested size, the engine retries smaller instead of failing to boot (`f162267`).
+
+### Apple Account sign-in: diagnosis
+
+The known limit ("sign-in fails with a verification error") was investigated on a macOS 27.2 guest:
+
+- The network is **not** the cause: DNS, TLS to `gs.apple.com` / `idmsa.apple.com` / `courier.push.apple.com`, the clock, and push port 5223 were all verified working inside the guest.
+- The guest's `akd` log shows the real failure: `VMHostBAASigning` fails with a `com.apple.MobileActivation.ErrorDomain` error — the guest cannot obtain a Basic Attestation Identity, so Apple's auth server rejects the sign-in. The same failure shape is reported for macOS 27.2 guests in [openai/tart#1420](https://github.com/openai/tart/issues/1420).
+- Consequence: fixing this needs the engine to provide the platform identity service Apple expects. It is not a settings, network or identity-string issue.
+
+### Performance tuning (`henge-env.txt`)
+
+`Documents/henge-env.txt` (one `KEY=VALUE` per line, `#` comments, `{Documents}` expands to the app's Documents folder) overrides engine knobs before **every** Mac start — no rebuild or relaunch needed. Field findings on an M1 iPad:
+
+- Screen mode **Performance** instead of Retina: ~30 % fewer pixels and a noticeably smoother guest; applies at the next Mac start.
+- `HV_WFI_SPIN=50` (idle CPUs watch 50 µs for work before sleeping): fewer latency spikes.
+- `HV_SUPERBLOCKS=1`: **avoid on macOS 27.2** — it caused a deterministic `watchdogd[384] exited` kernel panic ~30–60 s after boot, reproduced twice. Guest RAM pressure was ruled out by the panic log (compressor 0 %, no swap).
+- Thermal: a long session throttles the iPad itself ("thermal Hot — performance reduced" in the Details panel). After a cool-down the guest returned to 100k–270k blocks/s, versus 2k–20k blocks/s while throttled.
 
 ## Screenshots
 
