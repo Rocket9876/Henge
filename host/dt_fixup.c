@@ -25,6 +25,9 @@ static uint8_t *ram;
 static uint64_t ram_size, ram_base;
 static char want_name[32], want_model[32];
 static _Atomic int active; /* the scan thread reads it; stop() clears it from the guest thread */
+static _Atomic int scan_busy; /* 1 while the scan thread runs; stop() waits for it to clear, so
+                                 the RAM it scans is never freed under it (a restart tore the
+                                 machine down while the thread still read ram -> SIGSEGV) */
 static int total_changed, diag;
 static double started, last_pass;
 static uint64_t tracked[8];
@@ -33,6 +36,8 @@ static uint64_t final_off, final_len; /* the tree boot_args names, once known */
 static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an FDT blob */
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
+
+static void wait_thread_done(void);
 
 static double now(void) {
     struct timespec ts;
@@ -240,6 +245,7 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
 }
 
 int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id) {
+    wait_thread_done(); /* never re-point ram under a thread that still reads the old one */
     ram = r;
     ram_size = size;
     ram_base = base;
@@ -488,23 +494,33 @@ void hv_dt_fixup_poll(void) {
 
 static void *scan_thread(void *arg) {
     (void)arg;
-    while (active) {
+    while (atomic_load(&active)) {
         hv_dt_fixup_poll();
         usleep(1000);
     }
+    atomic_store(&scan_busy, 0);
     return NULL;
 }
 
+/* Wait until no scan thread is reading ram any more. */
+static void wait_thread_done(void) {
+    while (atomic_load(&scan_busy)) usleep(1000);
+}
+
 void hv_dt_fixup_run(void) {
+    wait_thread_done(); /* a previous thread may still be draining from an earlier boot */
     pthread_t t;
-    if (pthread_create(&t, NULL, scan_thread, NULL) == 0) pthread_detach(t);
+    atomic_store(&scan_busy, 1); /* before create: the thread may finish before we look */
+    if (pthread_create(&t, NULL, scan_thread, NULL) != 0) atomic_store(&scan_busy, 0);
+    else pthread_detach(t);
 }
 
 void hv_dt_fixup_stop(void) {
-    if (!active) return;
+    int was_active = atomic_exchange(&active, 0);
+    wait_thread_done();
+    if (!was_active) return;
     fprintf(stderr, "hengevm: device tree: the GPU drew after %llu passes (%llu tree magic seen, %llu valid, %llu name strings); %d string%s rewritten%s\n",
             (unsigned long long)passes, (unsigned long long)magic_seen, (unsigned long long)magic_valid,
             (unsigned long long)string_hits, total_changed, total_changed == 1 ? "" : "s",
             total_changed ? "" : ", the guest keeps its own name");
-    active = 0;
 }

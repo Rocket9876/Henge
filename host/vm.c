@@ -331,6 +331,10 @@ void hv_vm_destroy(void) {
     hv_net_detach();
     net_on = 0;
     hv_audio_detach();
+    if (dt_fixup_on) { /* the scan thread reads board.ram; it must be done before the RAM goes */
+        hv_dt_fixup_stop();
+        dt_fixup_on = 0;
+    }
     hv_vmapple_destroy(&board);
     hv_disk_close(&disk);
     hv_disk_close(&aux);
