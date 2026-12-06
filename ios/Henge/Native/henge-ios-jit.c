@@ -511,6 +511,40 @@ static void henge_ios_jit_log_map(const char *tag)
 static HengeDualMapping henge_ios_jit_allocate_real(size_t bytes);
 
 /*
+ * The largest free room below the limit, for the request below. The debugger's allocation is a
+ * first-fit walk of this task's address space, so where the JIT region lands is decided by the
+ * gaps, not by where this dylib happened to load. Under a container app the space below the
+ * limit can be almost full -- large reservations of the container's or the debugger's leave one
+ * hole too small for the requested region -- and then the first-fit lands above the limit, where
+ * generated code does not run, and the launch is lost. So the request adapts to the room: ask
+ * for what fits, and hold the room so nothing takes it between finding it and asking.
+ * Gaps below 4 GiB do not count: that is where the app's own image and its heap live, and no
+ * JIT region has ever been placed there. Returns 0 when there is no room at all.
+ */
+static void henge_ios_jit_find_low_gap(vm_address_t *start, uint64_t *size)
+{
+    *start = 0;
+    *size = 0;
+    mach_vm_address_t addr = 0, prev_end = 0;
+    for (int i = 0; i < 4096; i++) {
+        vm_size_t sz = 0;
+        vm_address_t a = (vm_address_t)addr;
+        natural_t depth = 0;
+        struct vm_region_submap_info_64 info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS) break;
+        uint64_t gap_end = a < HENGE_JIT_LOW_LIMIT ? a : HENGE_JIT_LOW_LIMIT;
+        if (prev_end >= (1ull << 32) && gap_end > prev_end && gap_end - prev_end > *size) {
+            *start = prev_end;
+            *size = gap_end - prev_end;
+        }
+        if (a + sz > prev_end) prev_end = a + sz;
+        addr = a + sz;
+        if (prev_end >= HENGE_JIT_LOW_LIMIT) break; /* every gap from here on is above the limit */
+    }
+}
+
+/*
  * The room for a Mac app's allocators. iOS gives an app with extended virtual addressing 64 GB of high address space,
  * 0x7000000000 to 0x8000000000 (measured on iOS 26; V8's iOS build says the same), and nothing large below it.
  * Chromium's Mac build reserves more than that at start, so the translation layer places those reservations itself
@@ -717,39 +751,73 @@ static HengeDualMapping henge_ios_jit_allocate_real(size_t bytes)
      */
     henge_ios_jit_log_map("before");
     henge_ios_jit_release_low_hold(bytes);
+
+    /* Size the request to the room below the limit. The debugger's allocation takes the lowest
+       gap that fits (seen doing exactly that, in both layouts), so a request larger than the
+       largest low gap runs past it and lands above the limit, where generated code does not run
+       and the launch is lost. The held block's hole only counts once released, and only when
+       this dylib loaded below the limit -- under a container app it can load above it, and then
+       the low room is whatever else is free there. */
+    vm_address_t gap_at = 0;
+    uint64_t gap = 0;
+    henge_ios_jit_find_low_gap(&gap_at, &gap);
+    size_t size = bytes;
+    if (gap && gap < bytes) {
+        size = (size_t)(gap & ~((1ull << 26) - 1)); /* whole 64 MiB steps */
+        HENGE_LOG("#%llu: the largest free room below %#llx is %llu MiB at %#llx; asking for %zu MiB, not %zu",
+                 (unsigned long long)n, (unsigned long long)HENGE_JIT_LOW_LIMIT,
+                 (unsigned long long)(gap >> 20), (unsigned long long)gap_at, size >> 20, bytes >> 20);
+    }
+    if (size < (512ull << 20)) {
+        HENGE_LOG("#%llu: no room below %#llx fits a region (largest free gap %llu MiB); "
+                 "a JIT region needs at least 512 MiB there.",
+                 (unsigned long long)n, (unsigned long long)HENGE_JIT_LOW_LIMIT,
+                 (unsigned long long)(gap >> 20));
+        return region;
+    }
+
     enum { kMaxAttempts = 3 };
     void *rx = NULL;
-    for (int attempt = 1; attempt <= kMaxAttempts; attempt++) {
-        HENGE_LOG("#%llu: requesting execute-capable region, size=%zu (%.1f MiB), "
-                 "attempt %d/%d",
-                 (unsigned long long)n, bytes, (double)bytes / (1024.0 * 1024.0),
-                 attempt, kMaxAttempts);
-
-        g_expecting_jit_trap = true;
-        rx = henge_brk_get_jit_mapping(NULL, bytes);
-        g_expecting_jit_trap = false;
-
-        HENGE_LOG("#%llu: BreakGetJITMapping returned %p", (unsigned long long)n, rx);
-        if (rx != NULL) {
-            break;
+    for (int round = 0; round < 2 && rx == NULL; round++) {
+        if (round > 0) {
+            /* It landed above the limit anyway -- the debugger's own idea of the room differs
+               from this one. One half-size request: a tighter fit may land below it. */
+            if (size <= (512ull << 20)) break;
+            size /= 2;
+            HENGE_LOG("#%llu: asking again at %zu MiB", (unsigned long long)n, size >> 20);
         }
-        if (attempt < kMaxAttempts) {
-            usleep(50 * 1000);
+        for (int attempt = 1; attempt <= kMaxAttempts; attempt++) {
+            HENGE_LOG("#%llu: requesting execute-capable region, size=%zu (%.1f MiB), "
+                     "attempt %d/%d",
+                     (unsigned long long)n, size, (double)size / (1024.0 * 1024.0),
+                     attempt, kMaxAttempts);
+
+            g_expecting_jit_trap = true;
+            rx = henge_brk_get_jit_mapping(NULL, size);
+            g_expecting_jit_trap = false;
+
+            HENGE_LOG("#%llu: BreakGetJITMapping returned %p", (unsigned long long)n, rx);
+            if (rx != NULL) {
+                break;
+            }
+            if (attempt < kMaxAttempts) {
+                usleep(50 * 1000);
+            }
+        }
+        if (rx != NULL && (uint64_t)(uintptr_t)rx + size > HENGE_JIT_LOW_LIMIT) {
+            /* Calling into it would hang the app with the debugger still attached. */
+            HENGE_LOG("#%llu: the JIT region came back at %p, above %#llx where generated code does not run; "
+                     "giving it back.", (unsigned long long)n, rx, (unsigned long long)HENGE_JIT_LOW_LIMIT);
+            vm_deallocate(mach_task_self(), (vm_address_t)rx, size);
+            rx = NULL;
         }
     }
 
     henge_ios_jit_log_map("after");
-    if (rx != NULL && (uint64_t)(uintptr_t)rx + bytes > HENGE_JIT_LOW_LIMIT) {
-        /* Calling into it would hang the app with the debugger still attached. */
-        HENGE_LOG("#%llu: the JIT region came back at %p, above %#llx where generated code does not run; "
-                  "giving it back. Quit Henge and open it again.", (unsigned long long)n, rx, HENGE_JIT_LOW_LIMIT);
-        vm_deallocate(mach_task_self(), (vm_address_t)rx, bytes);
-        return region;
-    }
     if (rx == NULL) {
-        HENGE_LOG("#%llu: FAILED after %d attempts. StikDebug must be attached with "
+        HENGE_LOG("#%llu: FAILED. StikDebug must be attached with "
                  "the Universal JIT script BEFORE the guest is started.",
-                 (unsigned long long)n, kMaxAttempts);
+                 (unsigned long long)n);
         return region;
     }
 
@@ -764,22 +832,22 @@ static HengeDualMapping henge_ios_jit_allocate_real(size_t bytes)
     const uintptr_t step = 16u << 20, reach = (uintptr_t)2 << 30;
     for (uintptr_t off = 0; off <= reach && kr != KERN_SUCCESS; off += step) {
         for (int side = 0; side < 2 && kr != KERN_SUCCESS; side++) {
-            uintptr_t want = side == 0 ? (uintptr_t)rx + bytes + off : (uintptr_t)rx - bytes - off;
-            if (side == 1 && (uintptr_t)rx < bytes + off + step) continue;
-            rw = (vm_address_t)want;
-            kr = vm_remap(mach_task_self(), &rw, (vm_size_t)bytes, /*mask=*/0, VM_FLAGS_FIXED,
+            uintptr_t cand = side == 0 ? (uintptr_t)rx + size + off : (uintptr_t)rx - size - off;
+            if (side == 1 && (uintptr_t)rx < size + off + step) continue;
+            rw = (vm_address_t)cand;
+            kr = vm_remap(mach_task_self(), &rw, (vm_size_t)size, /*mask=*/0, VM_FLAGS_FIXED,
                           mach_task_self(), (vm_address_t)rx, /*copy=*/FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE);
         }
     }
     if (kr != KERN_SUCCESS && g_high_hold[0]) {
         rw = (vm_address_t)HENGE_JIT_VIEW_AT; /* in the room's unheld middle, where Oilpan's lower half goes unused */
-        kr = vm_remap(mach_task_self(), &rw, (vm_size_t)bytes, 0, VM_FLAGS_FIXED, mach_task_self(), (vm_address_t)rx, FALSE,
+        kr = vm_remap(mach_task_self(), &rw, (vm_size_t)size, 0, VM_FLAGS_FIXED, mach_task_self(), (vm_address_t)rx, FALSE,
                       &cur_prot, &max_prot, VM_INHERIT_NONE);
     }
     if (kr != KERN_SUCCESS) {
         HENGE_LOG("#%llu: no free space within 2 GiB of rx=%p for the writable view: placing it anywhere", (unsigned long long)n, rx);
         rw = 0;
-        kr = vm_remap(mach_task_self(), &rw, (vm_size_t)bytes,
+        kr = vm_remap(mach_task_self(), &rw, (vm_size_t)size,
                       /*mask=*/0, VM_FLAGS_ANYWHERE,
                       mach_task_self(), (vm_address_t)rx,
                       /*copy=*/FALSE, &cur_prot, &max_prot,
@@ -787,23 +855,23 @@ static HengeDualMapping henge_ios_jit_allocate_real(size_t bytes)
     }
     if (kr != KERN_SUCCESS) {
         HENGE_LOG("#%llu: vm_remap failed for rx=%p size=%zu: %d (%s)",
-                 (unsigned long long)n, rx, bytes, (int)kr, mach_error_string(kr));
+                 (unsigned long long)n, rx, size, (int)kr, mach_error_string(kr));
         return region;
     }
 
-    kr = vm_protect(mach_task_self(), rw, (vm_size_t)bytes, /*set_maximum=*/FALSE,
+    kr = vm_protect(mach_task_self(), rw, (vm_size_t)size, /*set_maximum=*/FALSE,
                     VM_PROT_READ | VM_PROT_WRITE);
     if (kr != KERN_SUCCESS) {
         HENGE_LOG("#%llu: vm_protect(RW) failed for rw=%p size=%zu: %d (%s)",
-                 (unsigned long long)n, (void *)rw, bytes, (int)kr,
+                 (unsigned long long)n, (void *)rw, size, (int)kr,
                  mach_error_string(kr));
-        vm_deallocate(mach_task_self(), rw, (vm_size_t)bytes);
+        vm_deallocate(mach_task_self(), rw, (vm_size_t)size);
         return region;
     }
 
     region.rw_addr = (uint8_t *)rw;
     region.rx_addr = (uint8_t *)rx;
-    region.size    = bytes;
+    region.size    = size;
     atomic_store(&g_jit_available, true);
 
     HENGE_LOG("#%llu: dual mapping established: rw=%p rx=%p size=%zu diff=%+lld",
