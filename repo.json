@@ -27,6 +27,15 @@
       ],
       "versions": [
         {
+          "version": "0.3.1",
+          "buildVersion": "102",
+          "date": "2026-12-06T17:59:04Z",
+          "localizedDescription": "## Guest identity (patched build)\n- The guest Mac reports a realistic machine identity instead of the virtual machine's defaults: a generated serial (10 characters, from the alphabet Apple's post-2021 serials use), a real desktop model identifier (iMac 21.5-inch, MacBook-style identifiers are left out because the firmware's model slot is 13 characters), a matching product and chip name, and a NIC address with an Apple OUI.\n- Why: Apple's servers check the serial reported by the machine; the VM's default serial 1234 is not a valid one, which is why Apple-account sign-in fails (upstream issues #42 and #228). With a plausible identity, sign-in has a chance to work - but note Henge still does not emulate the Secure Enclave, so some accounts may still be rejected.\n- The identity is generated once per Mac and kept (macOS keys its keychain and preferences to the serial). A new Machine Identity section in the Mac's settings shows it; turning on report-host-identity resets it, since the two settings tell different stories.\n- Everything else is as in 0.3.0.\n\n## Installation\nSame as 0.3.0: SideStore, AltStore or LiveContainer import. Needs JIT, iOS 17 or later, an A14 or M1 chip or newer.",
+          "downloadURL": "https://github.com/Rocket9876/Henge/releases/download/guest-identity-0.3.1/Henge.ipa",
+          "size": 9654264,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.3.0",
           "buildVersion": "101",
           "date": "2026-11-10T23:53:38Z",
