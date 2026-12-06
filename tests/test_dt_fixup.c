@@ -11,7 +11,7 @@ static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
 static uint8_t blob[8192];
-static uint32_t spos, stroff, strpos, last_len_off;
+static uint32_t spos, stroff, strpos, last_len_off, last_vmm_len_off;
 
 static void put32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24);
@@ -56,6 +56,19 @@ static void b_prop_slot(const char *name, const char *value, uint32_t slot) {
 static void b_prop(const char *name, const char *value) {
     b_prop_slot(name, value, (uint32_t)strlen(value) + 1);
 }
+/* An integer property: a big-endian u32 value, like the firmware's vmm-present.
+   last_len_off points at its length field, so a test can check it never moves. */
+static void b_prop_u32(const char *name, uint32_t value) {
+    uint32_t nameoff = strpos, nn = (uint32_t)strlen(name) + 1;
+    memcpy(blob + stroff + strpos, name, nn);
+    strpos += nn;
+    last_len_off = spos + 4;
+    put32(blob + spos, 3);          /* FDT_PROP */
+    put32(blob + spos + 4, 4);      /* len = 4 */
+    put32(blob + spos + 8, nameoff);
+    put32(blob + spos + 12, value); /* big-endian value */
+    spos += 16;
+}
 static void b_finish(void) {
     put32(blob + spos, 9);
     spos += 4;
@@ -77,6 +90,8 @@ static void b_vmapple(const char *product_name, uint32_t *name_len_off) {
     b_begin("");
     b_prop("model", "VirtualMac2,1");
     b_prop("compatible", "VMA2MACOSAP");
+    b_prop_u32("vmm-present", 1); /* the VM marker the guest kernel reads (XNU IODTGetDefault) */
+    last_vmm_len_off = last_len_off;
     b_begin("product");
     b_prop("product-name", product_name);
     if (name_len_off) *name_len_off = last_len_off;
@@ -102,6 +117,8 @@ static void test_both(void) {
     CHECK(!memmem(blob, get32(blob + 4), "VirtualMac2,1", 12));
     CHECK(memmem(blob, get32(blob + 4), "iPhone18,1", 10));
     CHECK(memmem(blob, get32(blob + 4), "Apple M1 (Virtual)", 17)); /* the chip is the cfg region's business */
+    CHECK(get32(blob + last_vmm_len_off) == 4);          /* vmm-present keeps its length */
+    CHECK(get32(blob + last_vmm_len_off + 8) == 0);      /* ...and its value is zeroed */
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0);       /* a second pass changes nothing */
 }
 
@@ -246,13 +263,22 @@ static void a_prop(const char *name, const char *value, uint32_t size) {
     memcpy(adt + apos, value, size);
     apos += (size + 3) & ~3u;
 }
+static uint32_t adt_vmm_val_off;
 static void build_adt(void) {
     apos = 0;
     memset(adt, 0, sizeof adt);
-    a_u32(2); /* root: two properties */
+    a_u32(3); /* root: three properties */
     a_u32(1); /* one child */
     a_prop("model", "VirtualMac2,1\0", 14);
     a_prop("compatible", "VirtualMac2,1\0AppleVirtualPlatformARM\0", 38); /* must NOT change */
+    /* vmm-present = 1: the VM marker the guest kernel reads (XNU IODTGetDefault) */
+    memset(adt + apos, 0, 32);
+    memcpy(adt + apos, "vmm-present", 11);
+    apos += 32;
+    a_u32(4);
+    adt_vmm_val_off = apos;
+    adt[apos] = 0; adt[apos + 1] = 0; adt[apos + 2] = 0; adt[apos + 3] = 1;
+    apos += 4;
     a_u32(1); /* product child: one property */
     a_u32(0);
     a_prop("product-name", "Apple Virtual Machine 1\0", 24);
@@ -267,6 +293,8 @@ static void test_adt(void) {
     CHECK(!memmem(adt, apos, "Apple Virtual Machine 1", 23));
     CHECK(memmem(adt, apos, "VirtualMac2,1", 13));         /* compatible keeps it: driver matching safe */
     CHECK(memmem(adt, apos, "AppleVirtualPlatformARM", 23));
+    CHECK(adt[adt_vmm_val_off] == 0 && adt[adt_vmm_val_off + 1] == 0 &&
+          adt[adt_vmm_val_off + 2] == 0 && adt[adt_vmm_val_off + 3] == 0); /* vmm-present zeroed */
     int again = 0;
     CHECK(hv_dt_fixup_tree(0, apos) == 1);                 /* already held */
     (void)again;

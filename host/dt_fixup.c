@@ -72,6 +72,25 @@ static int replace(uint8_t *data, uint32_t len, const char *stock, const char *w
     return 1;
 }
 
+/* The root's vmm-present is what makes the guest kernel report
+   kern.hv_vmm_present=1: XNU reads it with IODTGetDefault("vmm-present", ...)
+   (bsd/kern/hvg_sysctl.c). A real Mac has no such property, so the sysctl
+   answers 0; Apple's sign-in / attestation chain reads a 1 as "this is a VM"
+   and refuses the Apple ID. Zeroing the value — the property keeps its name,
+   size and type — makes the guest answer 0, like real hardware. Idempotent: a
+   later pass sees 0 and does nothing, and a value iBoot puts back is zeroed
+   again by the re-patch loop. */
+static int vmm_logged;
+static int zero_vmm(uint8_t *data, uint32_t len) {
+    if (len < 4 || be32(data) == 0) return 0;
+    memset(data, 0, 4);
+    if (!vmm_logged) {
+        vmm_logged = 1;
+        fprintf(stderr, "hengevm: device tree: zeroed vmm-present; the guest will report kern.hv_vmm_present=0, like real hardware\n");
+    }
+    return 1;
+}
+
 /* One mismatch is worth the whole story: the slot's real size and value say
    whether the firmware differs from what this expects. A value already rewritten
    is not a mismatch. */
@@ -105,6 +124,8 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
                 *changed += replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
                 *changed += replace(p + off, size, STOCK_NAME, want_name);
+            else if (!strcmp(name, "vmm-present"))
+                zero_vmm(p + off, size);
         }
         off += (size + 3) & ~3u;
     }
@@ -162,6 +183,8 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             int r = replace(data, len, STOCK_NAME, want_name);
             if (r) changed += r;
             else mismatch("product-name", data, len, STOCK_NAME, want_name);
+        } else if (!strcmp(pname, "vmm-present")) {
+            zero_vmm(data, len);
         }
     }
     return changed;
@@ -173,6 +196,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     ram_base = base;
     want_name[0] = want_model[0] = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = 0;
+    vmm_logged = 0;
     final_off = final_len = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
