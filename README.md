@@ -89,6 +89,10 @@ The known limit ("sign-in fails with a verification error") was investigated on 
 - `HV_SUPERBLOCKS=1`: **avoid on macOS 27.2** — it caused a deterministic `watchdogd[384] exited` kernel panic ~30–60 s after boot, reproduced twice. Guest RAM pressure was ruled out by the panic log (compressor 0 %, no swap).
 - Thermal: a long session throttles the iPad itself ("thermal Hot — performance reduced" in the Details panel). After a cool-down the guest returned to 100k–270k blocks/s, versus 2k–20k blocks/s while throttled.
 
+### Restart crash fix (`320e4fc`)
+
+When the guest rebooted (e.g. after a kernel panic), Henge itself could die with SIGSEGV inside the device-tree scan thread: `hv_vm_destroy()` frees the guest RAM, but the detached scan thread kept reading it. The thread is now stopped synchronously before the RAM goes away (`hv_dt_fixup_stop()` waits for it to exit; `hv_dt_fixup_start()` refuses to re-point at RAM under a running thread). Covered by a threaded regression test.
+
 ## Screenshots
 
 <table>
