@@ -91,6 +91,53 @@ static int zero_vmm(uint8_t *data, uint32_t len) {
     return 1;
 }
 
+/* The virtual platform stamps its SKU into more strings than the two the
+   config region reaches: product-type fields carry "VirtualMac2,1", the
+   sub-type fields a VM code, model-number an order number of its own, and
+   product-description literally says "virtual machine ...". All of them are
+   readable out of the registry (system_profiler, ioreg, sysctl
+   hw.itemap_properties.*), so they are rewritten to the guest's identity in
+   place. Substring match, because one value may hold several strings. */
+static int replace_sub(uint8_t *data, uint32_t len, const char *stock, const char *want) {
+    uint32_t sl = (uint32_t)strlen(stock), n = (uint32_t)strlen(want) + 1;
+    if (n > sl || len < sl) return 0;
+    int c = 0;
+    for (uint32_t i = 0; i + sl <= len; i++) {
+        if (memcmp(data + i, stock, sl)) continue;
+        memcpy(data + i, want, n);
+        memset(data + i + n, 0, sl - n); /* no fragment of the stock string survives */
+        c++;
+        i += sl - 1;
+    }
+    return c;
+}
+
+/* What a real Mac of this model reports where the VM stamps its SKU; models
+   without an entry keep their stock values (better a gap than a guess). */
+static const struct { const char *model, *model_number, *description; } REAL_MAC[] = {
+    { "iMac21,1", "M1R33ZD/A", "iMac (24-inch, M1, 2021)" },
+};
+
+static int vm_strings(const char *name, uint8_t *data, uint32_t len) {
+    if (!want_model[0]) return 0;
+    int c = 0;
+    if (!strcmp(name, "sub-product-type") || !strcmp(name, "fdr-product-type") ||
+        !strcmp(name, "target-sub-type") || !strcmp(name, "unique-model")) {
+        c += replace_sub(data, len, "VirtualMac2,1", want_model);
+        c += replace_sub(data, len, "VMA2MACOSAP", want_model);
+    } else if (!strcmp(name, "model-number") || !strcmp(name, "product-description")) {
+        for (size_t i = 0; i < sizeof REAL_MAC / sizeof REAL_MAC[0]; i++) {
+            if (strcmp(want_model, REAL_MAC[i].model)) continue;
+            if (!strcmp(name, "model-number"))
+                c += replace(data, len, "VM001D/A", REAL_MAC[i].model_number);
+            else
+                c += replace(data, len, "virtual machine for ARM-v8.4 with Apple Silicon extensions",
+                             REAL_MAC[i].description);
+        }
+    }
+    return c;
+}
+
 /* One mismatch is worth the whole story: the slot's real size and value say
    whether the firmware differs from what this expects. A value already rewritten
    is not a mismatch. */
@@ -126,6 +173,7 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
                 *changed += replace(p + off, size, STOCK_NAME, want_name);
             else if (!strcmp(name, "vmm-present"))
                 zero_vmm(p + off, size);
+            *changed += vm_strings(name, p + off, size);
         }
         off += (size + 3) & ~3u;
     }
@@ -186,6 +234,7 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
         } else if (!strcmp(pname, "vmm-present")) {
             zero_vmm(data, len);
         }
+        changed += vm_strings(pname, data, len);
     }
     return changed;
 }

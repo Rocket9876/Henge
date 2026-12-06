@@ -6,11 +6,15 @@
 /* The guest's device tree hardcodes two identity strings the config region
    cannot reach: /product/product-name ("Apple Virtual Machine 1", the About
    This Mac title and System Information's Model Name) and the root `model`
-   ("VirtualMac2,1", hw.model and the Model Identifier). iBoot verifies the
+   ("VirtualMac2,1", hw.model and the Model Identifier), plus the VM's SKU
+   stamps (sub-/fdr-/target-product-type, unique-model, model-number,
+   product-description "...virtual machine...") that system_profiler, ioreg
+   and the hw.itemap_properties.* sysctls report. iBoot verifies the
    tree's signature once when it loads it, then fixes it up in place (serial,
    MACs, memory: the firmware's placeholders are sized for exactly that) and
    hands the same buffer to the kernel. While iBoot runs, this rewrites those
-   two strings in guest RAM the same way. Nothing on disk changes.
+   strings in guest RAM the same way. Nothing on disk changes. The compatible
+   list keeps its platform string: driver matching reads it.
 
    The window is iBoot's run: once the kernel has copied the tree into the
    IORegistry, editing the blob no longer reaches userspace. Two ways in: a

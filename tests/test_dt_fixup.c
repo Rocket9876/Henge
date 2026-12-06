@@ -300,6 +300,26 @@ static void test_adt(void) {
     (void)again;
 }
 
+static void test_vm_strings(void) {
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(4); /* root: four properties */
+    a_u32(0);
+    a_prop("sub-product-type", "VirtualMac2,1\0", 14);
+    a_prop("model-number", "VM001D/A\0\0\0\0\0\0\0\0", 16);
+    a_prop("product-description", "virtual machine for ARM-v8.4 with Apple Silicon extensions\0", 60);
+    a_prop("target-sub-type", "VMA2MACOSAP\0", 11);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iMac", "iMac21,1") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    CHECK(!memmem(adt, apos, "VirtualMac2,1", 13));
+    CHECK(memmem(adt, apos, "iMac21,1", 8));
+    CHECK(!memmem(adt, apos, "VM001D/A", 8));
+    CHECK(memmem(adt, apos, "M1R33ZD/A", 9));
+    CHECK(!memmem(adt, apos, "virtual machine", 15));
+    CHECK(memmem(adt, apos, "iMac (24-inch, M1, 2021)", 24));
+    CHECK(!memmem(adt, apos, "VMA2MACOSAP", 10));
+}
+
 int main(void) {
     test_both();
     test_name_only();
@@ -312,6 +332,7 @@ int main(void) {
     test_string_fallback();
     test_string_tree();
     test_adt();
+    test_vm_strings();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_dt_fixup: all pass\n");
     return failures ? 1 : 0;
