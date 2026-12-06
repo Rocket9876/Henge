@@ -57,6 +57,7 @@ struct MacSettingsView: View {
                     Toggle(isOn: Binding(get: { mac.reportHostIdentity ?? false }, set: {
                         mac.reportHostIdentity = $0
                         if !$0 { mac.reportHostModelID = false }
+                        if $0 { mac.identity = nil } /* the two settings tell different stories */
                         save()
                     })) {
                         Text("Report this \(Device.name)").font(.system(size: 16))
@@ -70,6 +71,48 @@ struct MacSettingsView: View {
                         Text("Reports \(Device.snappedModelIdentifier(forOS: mac.osName)) so this Mac shows a matching icon; the name stays \(Device.marketingName). Snaps to the newest \(Device.name) this macOS recognises. Experimental: macOS keys some hardware decisions off the model.")
                             .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
+                }
+                .padding(17)
+                .deskCard()
+
+                DeskHeading("Machine Identity")
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle(isOn: Binding(get: { mac.identity != nil }, set: {
+                        if $0 {
+                            if mac.identity == nil { mac.identity = GuestIdentity.generate() }
+                            mac.reportHostIdentity = false
+                            mac.reportHostModelID = false
+                        } else {
+                            mac.identity = nil
+                        }
+                        save()
+                    })) {
+                        Text("Use a realistic Mac identity").font(.system(size: 16))
+                    }
+                    if let id = mac.identity {
+                        Picker("Pretend to be", selection: Binding(get: {
+                            GuestIdentity.profiles.firstIndex { $0.id == id.modelID } ?? 0
+                        }, set: { i in
+                            mac.identity = GuestIdentity.generate(profile: i)
+                            save()
+                        })) {
+                            ForEach(GuestIdentity.profiles.indices, id: \.self) { i in
+                                Text(GuestIdentity.profiles[i].label).tag(i)
+                            }
+                        }
+                        .font(.system(size: 16))
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack { Text("Serial").font(.system(size: 13)).foregroundStyle(Desk.dim); Spacer(); Text(id.serial).font(.system(.footnote, design: .monospaced)) }
+                            HStack { Text("Network address").font(.system(size: 13)).foregroundStyle(Desk.dim); Spacer(); Text(id.mac).font(.system(.footnote, design: .monospaced)) }
+                        }
+                        Button("Regenerate") {
+                            mac.identity = GuestIdentity.generate(profile: GuestIdentity.profiles.firstIndex { $0.id == id.modelID } ?? 0)
+                            save()
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                    }
+                    Text("The Mac reports a generated serial, model, chip and network address, so it reads as a real Mac rather than a virtual one. Signing in to an Apple Account may still fail: the guest has no Secure Enclave, and Apple's checks look for one. Changes apply the next time this Mac starts; regenerating gives the Mac a new identity, which can confuse an installed macOS.")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
                 .padding(17)
                 .deskCard()

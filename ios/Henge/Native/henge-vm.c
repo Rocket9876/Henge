@@ -38,11 +38,29 @@ _Atomic int henge_tl_ran;
 
 /* What About This Mac reports (DeviceIdentity.swift): the device Henge runs on, as the guest sees it. */
 static char identity_soc[32], identity_name[32], identity_model[32];
+/* A realistic machine identity for the guest (GuestIdentity.swift): a generated serial and the
+   virtual NIC's address, so the Mac reads as a real machine instead of a virtual one. */
+static char identity_serial[32];
+static uint8_t identity_mac[6];
+static int identity_mac_set;
 
-void henge_vm_set_identity(const char *soc_name, const char *product_name, const char *model_id) {
+void henge_vm_set_identity(const char *soc_name, const char *product_name, const char *model_id,
+                           const char *serial, const char *mac) {
     snprintf(identity_soc, sizeof identity_soc, "%s", soc_name ? soc_name : "");
     snprintf(identity_name, sizeof identity_name, "%s", product_name ? product_name : "");
     snprintf(identity_model, sizeof identity_model, "%s", model_id ? model_id : "");
+    snprintf(identity_serial, sizeof identity_serial, "%s", serial ? serial : "");
+    identity_mac_set = 0;
+    if (mac) {
+        unsigned b[6] = {0};
+        if (sscanf(mac, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+            for (int i = 0; i < 6; i++) {
+                if (b[i] > 0xff) return;
+                identity_mac[i] = (uint8_t)b[i];
+            }
+            identity_mac_set = 1;
+        }
+    }
 }
 
 static void on_exit(int reason) {
@@ -199,6 +217,8 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
                     .soc_name = identity_soc[0] ? identity_soc : NULL,
                     .product_name = identity_name[0] ? identity_name : NULL,
                     .model_id = identity_model[0] ? identity_model : NULL,
+                    .serial = identity_serial[0] ? identity_serial : NULL,
+                    .mac_en0 = identity_mac_set ? identity_mac : NULL,
                     .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
     fprintf(stderr, "henge: booting with %d CPUs, %llu MB RAM, a %zu MB JIT region\n", cpus, (unsigned long long)ram_mb,
             jit->size >> 20);

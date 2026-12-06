@@ -605,13 +605,16 @@ struct SessionView: View {
             henge_vm_set_display_mm(0, 0)
         }
         HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
-        if mac.reportHostIdentity == true {
+        if let id = mac.identity {
+            henge_vm_set_identity(id.socName, id.productName, id.modelID, id.serial, id.mac)
+            HengeLog.log("session", "About This Mac reports \(id.productName) (model \(id.modelID), serial \(id.serial), NIC \(id.mac))")
+        } else if mac.reportHostIdentity == true {
             let modelID = Device.snappedModelIdentifier(forOS: mac.osName)
             henge_vm_set_identity(Device.chipName, Device.marketingName,
-                                  mac.reportHostModelID == true ? modelID : nil)
+                                  mac.reportHostModelID == true ? modelID : nil, nil, nil)
             HengeLog.log("session", "About This Mac reports \(Device.marketingName) (model \(modelID))")
         } else {
-            henge_vm_set_identity(nil, nil, nil)
+            henge_vm_set_identity(nil, nil, nil, nil, nil)
         }
         var rc: Int32 = -1
         if InstantResume.enabled, let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
