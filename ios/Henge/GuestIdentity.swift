@@ -32,7 +32,7 @@ struct GuestIdentity: Codable, Hashable {
         let p = profiles[max(0, min(profile, profiles.count - 1))]
         var serial = ""
         for _ in 0..<10 { serial.append(serialAlphabet.randomElement()!) }
-        let suffix = (0..<3).map { String(format: "%02X", UInt8.random(in: 0...255)) }.joined(separator: ":")
+        let suffix = (0..<3).map { _ in String(format: "%02X", UInt8.random(in: 0...255)) }.joined(separator: ":")
         return GuestIdentity(serial: serial, modelID: p.id, productName: p.productName,
                              socName: p.socName, mac: "\(appleOUIs.randomElement()!):\(suffix)")
     }
