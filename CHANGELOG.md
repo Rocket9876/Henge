@@ -6,6 +6,12 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The Secure Enclave is on by default
+- The SEP emulation (off by default until now) turns itself on: Settings > Secure Enclave
+  carries a switch (on by default), and Henge sets `HV_SEP=1` itself, so testing a build no
+  longer needs a hand-made `Documents/henge-env.txt`. `HV_SEP_LOG=1` there still adds a log
+  of every SEP message.
+
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
   a Magic Trackpad 2 (Apple's vendor multitouch format) on the xHCI USB bus, so the guest's

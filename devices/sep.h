@@ -6,6 +6,7 @@
 
 #include "gicv3.h"
 #include "machine.h"
+#include "sep_acm.h"
 #include "sep_keys.h"
 #include "sep_keybag.h"
 
@@ -96,6 +97,7 @@ typedef struct HvSep {
     uint32_t acm_tracking; /* its context tracking counter, 0 before the first context */
     uint32_t acm_uses;     /* the context pool's use counter, for the LRU eviction */
     HvSepAcmSet acm_sets[HV_SEP_ACM_SETS]; /* the credential manager's contexts */
+    SepAcmEnv env;         /* the environment variables (sep_acm.c), as InitCredentialEngine sets them */
     /* The user keybags (sep_keybag.c) and the derivation in flight: while one
        runs the SEP answers no other sks request (Stela's unanswerable
        refusal), and hv_sep_poll steps it one slice per tick. */

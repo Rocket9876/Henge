@@ -185,13 +185,17 @@ enum {
 /* The credential manager's commands and errors (credentials/acm.rs). */
 #define SCRD_CONTEXT_CREATE 1
 #define SCRD_CONTEXT_DELETE 2
+#define SCRD_VERIFY_POLICY 3
 #define SCRD_CONTAINS_CREDENTIAL_TYPE 4
 #define SCRD_ADD_CREDENTIAL 5
 #define SCRD_REMOVE_CREDENTIAL_BY_TYPE 9
+#define SCRD_SET_ENVIRONMENT_VARIABLE 24
+#define SCRD_GET_ENVIRONMENT_VARIABLE 25
 #define SCRD_HANDLE_EXISTS 18
 #define SCRD_EXTERNALIZE_CONTEXT 19
 #define SCRD_CONTEXT_CREATE_WITH_TRACKING 36
 #define SCRD_HANDLE_EXISTS_WITH_TRACKING 37
+#define SCRD_SET_ENVIRONMENT_VARIABLE_EXTENDED 44
 #define SCRD_CONTEXT_CREATE_PINNED 52
 #define SCRD_NOT_EXTERNALIZED -1
 #define SCRD_NO_CONTEXT -2
@@ -1226,9 +1230,9 @@ static void sep_scrd(HvSep *s, HvSepFrame f) {
         sep_push(s, (HvSepFrame){SVC_SCRD, f.tag, SCRD_HEAD_BYTES, 0, SCRD_UNSUPPORTED});
         return;
     }
-    uint8_t command = cmd[4], argument = cmd[5];
+    uint8_t command = cmd[4], argument = cmd[5], version = cmd[7];
     size_t inputn = length - (SCRD_REQUEST_BYTES + SCRD_COMMAND_BYTES);
-    uint8_t served[32];
+    uint8_t served[SEP_ACM_VERIFY_REPLY_MAX]; /* a verify policy's answer is the largest */
     size_t servedn = 0;
     int unmodeled = 0, acm = 0; /* the acm status: 0 is success, errors are negative */
     switch (command) {
@@ -1471,11 +1475,93 @@ static void sep_scrd(HvSep *s, HvSepFrame f) {
         s->acm_sets[r].externalized = 1;
         break; /* success: the head alone */
     }
+    case SCRD_VERIFY_POLICY: {
+        /* acm.rs verify_policy(): the request's handle, policy name, preflight
+           byte and parameters; a known policy over an existing context answers
+           the satisfied u32 and the requirement the head's version serializes.
+           The ACL parameters are reported, never evaluated. */
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        SepAcmVerifyRequest vr;
+        if (sep_acm_verify_parse(rq, inputn, &vr) != 0) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        int kind = sep_acm_policy_named(vr.name, vr.namelen);
+        if (kind == SEP_ACM_POLICY_UNKNOWN) {
+            unmodeled = 1; /* this policy is not modeled */
+            break;
+        }
+        if (handle_is(vr.handle, 0xff)) {
+            acm = SCRD_BAD_PARAMETER;
+            break;
+        }
+        int r = sk_acm_usable(s, vr.handle);
+        if (r < 0) {
+            acm = r;
+            break;
+        }
+        int passcode = 0;
+        const HvSepAcmSet *set = &s->acm_sets[r];
+        for (int i = 0; i < set->cred_count; i++)
+            if (set->creds[i].kind == SCRD_CRED_PASSCODE_VALIDATED) passcode = 1;
+        int satisfied = 0;
+        size_t reqn = kind == SEP_ACM_POLICY_BIOMETRICS
+                          ? sep_acm_policy_biometrics(served + 4, sizeof served - 4, version)
+                          : sep_acm_policy_owner(served + 4, sizeof served - 4, version, passcode,
+                                                 &satisfied);
+        if (reqn == 0) {
+            acm = SCRD_BAD_PARAMETER; /* the answer cannot happen not to fit */
+            break;
+        }
+        served[0] = (uint8_t)(satisfied != 0);
+        served[1] = served[2] = served[3] = 0;
+        servedn = 4 + reqn;
+        break;
+    }
+    case SCRD_GET_ENVIRONMENT_VARIABLE: {
+        /* acm.rs environment_variable(): the variable's data, or the
+           executor's code; Lockdown Mode reads as off (sep_acm.c). */
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        size_t outlen = 0;
+        int32_t code = 0;
+        SepAcmStatus st =
+            sep_acm_env_command_get(&s->env, rq, inputn, served, sizeof served, &outlen, &code);
+        if (st == SEP_ACM_REFUSED) {
+            acm = code;
+            break;
+        }
+        if (st == SEP_ACM_UNMODELED) {
+            unmodeled = 1;
+            break;
+        }
+        servedn = outlen;
+        break;
+    }
+    case SCRD_SET_ENVIRONMENT_VARIABLE:
+    case SCRD_SET_ENVIRONMENT_VARIABLE_EXTENDED: {
+        /* acm.rs set_environment_variable(): command 24 takes the variable
+           and the rest as the data (none clears), command 44 the extended
+           layout; success answers with the head alone. */
+        const uint8_t *rq = cmd + SCRD_COMMAND_BYTES;
+        int32_t code = 0;
+        SepAcmStatus st = sep_acm_env_command_set(&s->env,
+                                                  command == SCRD_SET_ENVIRONMENT_VARIABLE_EXTENDED, rq,
+                                                  inputn, &code);
+        if (st == SEP_ACM_REFUSED) {
+            acm = code;
+            break;
+        }
+        if (st == SEP_ACM_UNMODELED) {
+            unmodeled = 1;
+            break;
+        }
+        break; /* success: the head alone */
+    }
     default:
         unmodeled = 1;
         break;
     }
-    uint8_t output[SCRD_HEAD_BYTES + 32];
+    uint8_t output[SCRD_HEAD_BYTES + SEP_ACM_VERIFY_REPLY_MAX];
     size_t outputn = SCRD_HEAD_BYTES;
     memcpy(output, head, outputn);
     uint32_t status;
@@ -1669,6 +1755,7 @@ HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t 
     s->log = getenv("HV_SEP_LOG") != NULL;
     s->state = 1;          /* SEPROM */
     s->acm_logging = 0x28; /* the credential manager's initial logging level */
+    sep_acm_env_init(&s->env); /* the variables InitCredentialEngine sets */
     for (int i = 0; i < 4; i++) s->levels[i] = -1;
     /* Provision the machine roots (sep_keys.c): Stela's roots are provisioned
        per machine at the factory; Henge derives them from the ECID instead.
