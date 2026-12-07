@@ -26,6 +26,9 @@ typedef struct HvVmConfig {
        model_id changes hw.model: experimental. Not applied to installer boots. */
     const char *serial, *model, *soc_name;
     const char *product_name, *model_id;
+    /* The virtual NIC's Ethernet address (six bytes; NULL: Henge's own 02:48:56:4D:00:01,
+       which is locally administered and no real Mac carries). */
+    const uint8_t *mac_en0;
     /* JIT memory the host already has (iOS: granted by a debugger), or NULL to map it here. */
     void *jit_rx, *jit_rw;
     size_t jit_bytes;         /* 0: 768 MB */

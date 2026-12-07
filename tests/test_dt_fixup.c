@@ -11,7 +11,7 @@ static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
 static uint8_t blob[8192];
-static uint32_t spos, stroff, strpos, last_len_off;
+static uint32_t spos, stroff, strpos, last_len_off, last_vmm_len_off;
 
 static void put32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24);
@@ -61,6 +61,19 @@ static void b_prop_slot(const char *name, const char *value, uint32_t slot) {
 static void b_prop(const char *name, const char *value) {
     b_prop_slot(name, value, (uint32_t)strlen(value) + 1);
 }
+/* An integer property: a big-endian u32 value, like the firmware's vmm-present.
+   last_len_off points at its length field, so a test can check it never moves. */
+static void b_prop_u32(const char *name, uint32_t value) {
+    uint32_t nameoff = strpos, nn = (uint32_t)strlen(name) + 1;
+    memcpy(blob + stroff + strpos, name, nn);
+    strpos += nn;
+    last_len_off = spos + 4;
+    put32(blob + spos, 3);          /* FDT_PROP */
+    put32(blob + spos + 4, 4);      /* len = 4 */
+    put32(blob + spos + 8, nameoff);
+    put32(blob + spos + 12, value); /* big-endian value */
+    spos += 16;
+}
 static void b_finish(void) {
     put32(blob + spos, 9);
     spos += 4;
@@ -82,6 +95,8 @@ static void b_vmapple(const char *product_name, uint32_t *name_len_off) {
     b_begin("");
     b_prop("model", "VirtualMac2,1");
     b_prop("compatible", "VMA2MACOSAP");
+    b_prop_u32("vmm-present", 1); /* the VM marker the guest kernel reads (XNU IODTGetDefault) */
+    last_vmm_len_off = last_len_off;
     b_begin("product");
     b_prop("product-name", product_name);
     if (name_len_off) *name_len_off = last_len_off;
@@ -99,7 +114,7 @@ static void test_both(void) {
     uint32_t len_off = 0;
     b_vmapple("Apple Virtual Machine 1", &len_off);
     CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
-    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 2);
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 3); /* model + product-name + the vmm tell */
     CHECK(memcmp(blob + len_off + 8, "iPhone 17 Pro\0", 14) == 0);
     CHECK(get32(blob + len_off) == 24);                    /* the property keeps its length */
     for (uint32_t i = 14; i < 24; i++) CHECK(blob[len_off + 8 + i] == 0); /* NUL-padded */
@@ -107,13 +122,15 @@ static void test_both(void) {
     CHECK(!memmem(blob, get32(blob + 4), "VirtualMac2,1", 12));
     CHECK(memmem(blob, get32(blob + 4), "iPhone18,1", 10));
     CHECK(memmem(blob, get32(blob + 4), "Apple M1 (Virtual)", 17)); /* the chip is the cfg region's business */
+    CHECK(get32(blob + last_vmm_len_off) == 4);          /* vmm-present keeps its length */
+    CHECK(get32(blob + last_vmm_len_off + 8) == 0);      /* ...and its value is zeroed */
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0);       /* a second pass changes nothing */
 }
 
 static void test_name_only(void) {
     b_vmapple("Apple Virtual Machine 1", NULL);
     CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", NULL) == 1);
-    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 1);
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 2); /* product-name + the vmm tell */
     CHECK(memmem(blob, get32(blob + 4), "VirtualMac2,1", 12));
 }
 
@@ -122,7 +139,7 @@ static void test_too_long(void) {
     b_vmapple("Apple Virtual Machine 1", &len_off);
     /* The vmm-present watch is active even when the name does not fit. */
     CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "A name far too long for the slot", NULL) == 1);
-    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* nothing fits: nothing to do */
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 1); /* the name does not fit; only the vmm tell goes */
     CHECK(memcmp(blob + len_off + 8, "Apple Virtual Machine 1", 24) == 0);
 }
 
@@ -160,7 +177,7 @@ static void test_vmm_present(void) {
 static void test_other_tree(void) {
     b_vmapple("Some Other Machine", NULL);
     CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
-    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 1); /* the model is stock; the name is not ours to touch */
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 2); /* the model is stock and the vmm tell goes; the name is not ours to touch */
     CHECK(memmem(blob, get32(blob + 4), "Some Other Machine", 19));
 }
 
@@ -284,6 +301,7 @@ static void a_prop(const char *name, const char *value, uint32_t size) {
     memcpy(adt + apos, value, size);
     apos += (size + 3) & ~3u;
 }
+static uint32_t adt_vmm_val_off;
 static void build_adt(void) {
     apos = 0;
     memset(adt, 0, sizeof adt);
@@ -292,6 +310,7 @@ static void build_adt(void) {
     a_prop("model", "VirtualMac2,1\0", 14);
     a_prop("compatible", "VirtualMac2,1\0AppleVirtualPlatformARM\0", 38); /* must NOT change */
     vmm_off = apos + 36; /* name[32] + size, then the value */
+    adt_vmm_val_off = vmm_off;
     a_prop("vmm-present", "\x01\x00\x00\x00", 4); /* the VM tell: must go to zero */
     a_u32(1); /* product child: one property */
     a_u32(0);
@@ -311,9 +330,31 @@ static void test_adt(void) {
     CHECK(!memmem(adt, apos, "Apple Virtual Machine 1", 23));
     CHECK(memmem(adt, apos, "VirtualMac2,1", 13));         /* compatible keeps it: driver matching safe */
     CHECK(memmem(adt, apos, "AppleVirtualPlatformARM", 23));
+    CHECK(adt[adt_vmm_val_off] == 0 && adt[adt_vmm_val_off + 1] == 0 &&
+          adt[adt_vmm_val_off + 2] == 0 && adt[adt_vmm_val_off + 3] == 0); /* vmm-present zeroed */
     int again = 0;
     CHECK(hv_dt_fixup_tree(0, apos) == 1);                 /* already held */
     (void)again;
+}
+
+static void test_vm_strings(void) {
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(4); /* root: four properties */
+    a_u32(0);
+    a_prop("sub-product-type", "VirtualMac2,1\0", 14);
+    a_prop("model-number", "VM001D/A\0\0\0\0\0\0\0\0", 16);
+    a_prop("product-description", "virtual machine for ARM-v8.4 with Apple Silicon extensions\0", 60);
+    a_prop("target-sub-type", "VMA2MACOSAP\0", 11);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iMac", "iMac21,1") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    CHECK(!memmem(adt, apos, "VirtualMac2,1", 13));
+    CHECK(memmem(adt, apos, "iMac21,1", 8));
+    CHECK(!memmem(adt, apos, "VM001D/A", 8));
+    CHECK(memmem(adt, apos, "M1R33ZD/A", 9));
+    CHECK(!memmem(adt, apos, "virtual machine", 15));
+    CHECK(memmem(adt, apos, "iMac (24-inch, M1, 2021)", 24));
+    CHECK(!memmem(adt, apos, "VMA2MACOSAP", 10));
 }
 
 int main(void) {
@@ -329,6 +370,7 @@ int main(void) {
     test_string_tree();
     test_adt();
     test_vmm_present();
+    test_vm_strings();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_dt_fixup: all pass\n");
     return failures ? 1 : 0;

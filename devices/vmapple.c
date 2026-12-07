@@ -174,7 +174,12 @@ extern kern_return_t mach_memory_entry_ownership(mach_port_t entry, task_t owner
 static uint8_t *alloc_no_footprint(uint64_t size) {
     enum { CHUNK = 128u << 20, MAP_MEM_LEDGER_TAGGED_ = 0x002000, MAP_MEM_NAMED_CREATE_ = 0x020000, LEDGER_TAG_DEFAULT = 1, LEDGER_NO_FOOTPRINT = 1 };
     vm_address_t base = 0;
-    if (vm_allocate(mach_task_self(), &base, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NULL;
+    kern_return_t kr_alloc = vm_allocate(mach_task_self(), &base, size, VM_FLAGS_ANYWHERE);
+    if (kr_alloc != KERN_SUCCESS) {
+        fprintf(stderr, "hengevm: vm_allocate of %llu MB for footprint-free RAM failed: 0x%x (%s)\n",
+                (unsigned long long)(size >> 20), (unsigned)kr_alloc, mach_error_string(kr_alloc));
+        return NULL;
+    }
     for (uint64_t off = 0; off < size; off += CHUNK) {
         uint64_t len = size - off < CHUNK ? size - off : CHUNK;
         memory_object_size_t got = len;
@@ -255,44 +260,77 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     b->cpu = cpu;
     b->ncpus = cfg->nr_cpus ? (int)cfg->nr_cpus : 1;
     if (b->ncpus > HV_MAX_CPUS) b->ncpus = HV_MAX_CPUS;
-    b->ram_size = ram_size;
     /* HV_RAM_FILE: guest RAM in a file. iOS's memory limit counts anonymous
        pages and not pages of a mapped file, which it can also write out and
        drop by itself, so the guest can have more RAM than the app may hold.
        The file is unlinked at once and goes away with the process. */
     const char *ram_file = getenv("HV_RAM_FILE");
     b->ram = MAP_FAILED;
-    if (!getenv("HV_RAM_NO_LEDGER")) {
-        uint8_t *free_of_footprint = alloc_no_footprint(ram_size);
-        if (free_of_footprint) b->ram = free_of_footprint;
-    }
-    if (b->ram == MAP_FAILED && ram_file && *ram_file) {
-        int fd = open(ram_file, O_RDWR | O_CREAT | O_TRUNC, 0600);
-        if (fd >= 0) {
-            unlink(ram_file);
-            if (ftruncate(fd, (off_t)ram_size) == 0)
-                b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (b->ram != MAP_FAILED) b->ram_fd = fd; /* the balloon punches holes in it */
-            else close(fd);
+    /* The guest's RAM, at the size asked for or less. Every refusal below says
+       what it was and why. When the asked size cannot be had at all, the guest
+       still boots with less -- three quarters at a time, down to 512 MB --
+       rather than not booting: a smaller Mac is slow, a missing one is nothing. */
+    uint64_t size = ram_size;
+    for (;;) {
+        b->ram_size = size;
+        if (!getenv("HV_RAM_NO_LEDGER")) {
+            uint8_t *free_of_footprint = alloc_no_footprint(size);
+            if (free_of_footprint) b->ram = free_of_footprint;
         }
-        if (b->ram == MAP_FAILED) fprintf(stderr, "hengevm: guest RAM file %s failed: %s; using anonymous memory\n", ram_file, strerror(errno));
-        else {
-            fprintf(stderr, "hengevm: guest RAM (%llu MB) is backed by a file\n", (unsigned long long)(ram_size >> 20));
-            if (!getenv("HV_RAM_NO_PREFAULT")) {
-                struct PrefaultArgs *a = malloc(sizeof *a);
-                a->ram = b->ram, a->size = ram_size;
-                if (pthread_create(&b->prefault_thread, NULL, prefault_thread, a) == 0) b->prefault_started = 1;
-                else free(a);
+        if (b->ram == MAP_FAILED && ram_file && *ram_file) {
+            int fd = open(ram_file, O_RDWR | O_CREAT | O_TRUNC, 0600);
+            if (fd < 0) {
+                fprintf(stderr, "hengevm: guest RAM file %s: open failed: %s\n", ram_file, strerror(errno));
+            } else {
+                unlink(ram_file);
+                if (ftruncate(fd, (off_t)size) != 0) {
+                    fprintf(stderr, "hengevm: guest RAM file %s: ftruncate to %llu MB failed: %s\n",
+                            ram_file, (unsigned long long)(size >> 20), strerror(errno));
+                    close(fd);
+                } else {
+                    b->ram = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    if (b->ram == MAP_FAILED)
+                        fprintf(stderr, "hengevm: guest RAM file %s: mmap of %llu MB failed: %s\n",
+                                ram_file, (unsigned long long)(size >> 20), strerror(errno));
+                    else b->ram_fd = fd; /* the balloon punches holes in it */
+                }
+            }
+            if (b->ram == MAP_FAILED) fprintf(stderr, "hengevm: guest RAM file unusable; using anonymous memory\n");
+            else {
+                fprintf(stderr, "hengevm: guest RAM (%llu MB) is backed by a file\n", (unsigned long long)(size >> 20));
+                if (!getenv("HV_RAM_NO_PREFAULT")) {
+                    struct PrefaultArgs *a = malloc(sizeof *a);
+                    a->ram = b->ram, a->size = size;
+                    if (pthread_create(&b->prefault_thread, NULL, prefault_thread, a) == 0) b->prefault_started = 1;
+                    else free(a);
+                }
             }
         }
+        if (b->ram == MAP_FAILED) {
+            b->ram = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (b->ram == MAP_FAILED)
+                fprintf(stderr, "hengevm: anonymous mmap of %llu MB failed: %s\n",
+                        (unsigned long long)(size >> 20), strerror(errno));
+        }
+        if (b->ram != MAP_FAILED) break;
+        if (size <= (512ull << 20)) {
+            fprintf(stderr, "hengevm: not even 512 MB of guest RAM could be had; giving up\n");
+            return -1;
+        }
+        uint64_t next = size - (size >> 2); /* three quarters of the last try */
+        if (next < (512ull << 20)) next = 512ull << 20;
+        fprintf(stderr, "hengevm: guest RAM of %llu MB could not be allocated; trying %llu MB\n",
+                (unsigned long long)(size >> 20), (unsigned long long)(next >> 20));
+        size = next;
     }
-    if (b->ram == MAP_FAILED) b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (b->ram == MAP_FAILED) return -1;
     b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (b->rom == MAP_FAILED) return -1;
+    if (b->rom == MAP_FAILED) {
+        fprintf(stderr, "hengevm: ROM mmap failed: %s\n", strerror(errno));
+        return -1;
+    }
     /* QEMU maps the firmware as RAM, and so do we. */
     hv_machine_add_ram(m, VMAPPLE_FIRMWARE, ROM_SIZE, b->rom, 0);
-    hv_machine_add_ram(m, VMAPPLE_MEM, ram_size, b->ram, 0);
+    hv_machine_add_ram(m, VMAPPLE_MEM, size, b->ram, 0);
 
     b->gic = hv_gicv3_create(m, VMAPPLE_GIC_DIST, VMAPPLE_GIC_REDIST);
     hv_machine_add_mmio(m, VMAPPLE_GIC_MSI, 0x10000, b, gic_msi_read, gic_msi_write, "gic-msi");
@@ -304,9 +342,9 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     hv_machine_add_mmio(m, VMAPPLE_PVPANIC, 2, b, pvpanic_read, pvpanic_write, "pvpanic");
     b->pvg = hv_pvg_lite_create(m, b->gic, VMAPPLE_GFX, VMAPPLE_IOSFC, 32 + 0x11, 32 + 0x10);
     hv_machine_add_mmio(m, VMAPPLE_RTC_SELECT, 0x4000, b, rtc_select_read, rtc_select_write, "rtc-select");
-    avp_regs_create(b, ram_size);
+    avp_regs_create(b, size);
     HvCfgParams p = *cfg;
-    p.ram_size = ram_size;
+    p.ram_size = size;
     b->cfg = hv_cfg_create(m, VMAPPLE_CONFIG, &p);
     b->pcie = hv_pcie_create(m, b->gic, VMAPPLE_PCIE_ECAM, 0x10000000, VMAPPLE_PCIE_MMIO, 0x1fff0000,
                              32 + VMAPPLE_IRQ_PCIE);
@@ -321,9 +359,12 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     b->keyboard = hv_virtio_input_create(m, b->pcie, HV_VINPUT_KEYBOARD);
     if (!order) b->mouse = hv_virtio_input_create(m, b->pcie, HV_VINPUT_MOUSE);
     if (!getenv("HV_NO_SOUND")) b->snd = hv_virtio_snd_create(m, b->pcie);
-    if ((aux && !b->aux_blk) || (root && !b->root_blk)) return -1;
+    if ((aux && !b->aux_blk) || (root && !b->root_blk)) {
+        fprintf(stderr, "hengevm: virtio block device creation failed (aux %p, root %p)\n", (void *)b->aux_blk, (void *)b->root_blk);
+        return -1;
+    }
     if (getenv("HV_BALLOON")) {
-        b->balloon = hv_virtio_balloon_create(m, b->pcie, b->ram, VMAPPLE_MEM, ram_size, b->ram_fd);
+        b->balloon = hv_virtio_balloon_create(m, b->pcie, b->ram, VMAPPLE_MEM, size, b->ram_fd);
         hv_virtio_balloon_set_target(b->balloon, (uint64_t)atoll(getenv("HV_BALLOON")) << 20);
     }
     /* Installer boots (the ROM goes to DFU) get the USB device port, as VZ gives it. */

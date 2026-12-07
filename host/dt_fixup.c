@@ -25,6 +25,9 @@ static uint8_t *ram;
 static uint64_t ram_size, ram_base;
 static char want_name[32], want_model[32];
 static _Atomic int active; /* the scan thread reads it; stop() clears it from the guest thread */
+static _Atomic int scan_busy; /* 1 while the scan thread runs; stop() waits for it to clear, so
+                                 the RAM it scans is never freed under it (a restart tore the
+                                 machine down while the thread still read ram -> SIGSEGV) */
 static int total_changed, diag;
 static double started, last_pass;
 static uint64_t tracked[8];
@@ -33,6 +36,8 @@ static uint64_t final_off, final_len; /* the tree boot_args names, once known */
 static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an FDT blob */
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
+
+static void wait_thread_done(void);
 
 static double now(void) {
     struct timespec ts;
@@ -72,18 +77,70 @@ static int replace(uint8_t *data, uint32_t len, const char *stock, const char *w
     return 1;
 }
 
-/* The VM tell XNU reads back: bsd/kern/hvg_sysctl.c answers kern.hv_vmm_present
-   on arm64 from IODTGetDefault("vmm-present"), and user space (mobileactivationd
-   and Apple's attestation chain) takes the VM path when it reads 1. On bare metal
-   the property is absent and the read is 0, so zeroing the value here makes the
-   guest answer like a physical Mac. Idempotent: an all-zero slot changes nothing. */
-static int zero_value(uint8_t *data, uint32_t len) {
-    for (uint32_t i = 0; i < len; i++)
-        if (data[i]) {
-            memset(data, 0, len);
-            return 1;
+/* The root's vmm-present is what makes the guest kernel report
+   kern.hv_vmm_present=1: XNU reads it with IODTGetDefault("vmm-present", ...)
+   (bsd/kern/hvg_sysctl.c). A real Mac has no such property, so the sysctl
+   answers 0; Apple's sign-in / attestation chain reads a 1 as "this is a VM"
+   and refuses the Apple ID. Zeroing the value — the property keeps its name,
+   size and type — makes the guest answer 0, like real hardware. Idempotent: a
+   later pass sees 0 and does nothing, and a value iBoot puts back is zeroed
+   again by the re-patch loop. */
+static int vmm_logged;
+static int zero_vmm(uint8_t *data, uint32_t len) {
+    if (len < 4 || be32(data) == 0) return 0;
+    memset(data, 0, 4);
+    if (!vmm_logged) {
+        vmm_logged = 1;
+        fprintf(stderr, "hengevm: device tree: zeroed vmm-present; the guest will report kern.hv_vmm_present=0, like real hardware\n");
+    }
+    return 1;
+}
+
+/* The virtual platform stamps its SKU into more strings than the two the
+   config region reaches: product-type fields carry "VirtualMac2,1", the
+   sub-type fields a VM code, model-number an order number of its own, and
+   product-description literally says "virtual machine ...". All of them are
+   readable out of the registry (system_profiler, ioreg, sysctl
+   hw.itemap_properties.*), so they are rewritten to the guest's identity in
+   place. Substring match, because one value may hold several strings. */
+static int replace_sub(uint8_t *data, uint32_t len, const char *stock, const char *want) {
+    uint32_t sl = (uint32_t)strlen(stock), n = (uint32_t)strlen(want) + 1;
+    if (n > sl || len < sl) return 0;
+    int c = 0;
+    for (uint32_t i = 0; i + sl <= len; i++) {
+        if (memcmp(data + i, stock, sl)) continue;
+        memcpy(data + i, want, n);
+        memset(data + i + n, 0, sl - n); /* no fragment of the stock string survives */
+        c++;
+        i += sl - 1;
+    }
+    return c;
+}
+
+/* What a real Mac of this model reports where the VM stamps its SKU; models
+   without an entry keep their stock values (better a gap than a guess). */
+static const struct { const char *model, *model_number, *description; } REAL_MAC[] = {
+    { "iMac21,1", "M1R33ZD/A", "iMac (24-inch, M1, 2021)" },
+};
+
+static int vm_strings(const char *name, uint8_t *data, uint32_t len) {
+    if (!want_model[0]) return 0;
+    int c = 0;
+    if (!strcmp(name, "sub-product-type") || !strcmp(name, "fdr-product-type") ||
+        !strcmp(name, "target-sub-type") || !strcmp(name, "unique-model")) {
+        c += replace_sub(data, len, "VirtualMac2,1", want_model);
+        c += replace_sub(data, len, "VMA2MACOSAP", want_model);
+    } else if (!strcmp(name, "model-number") || !strcmp(name, "product-description")) {
+        for (size_t i = 0; i < sizeof REAL_MAC / sizeof REAL_MAC[0]; i++) {
+            if (strcmp(want_model, REAL_MAC[i].model)) continue;
+            if (!strcmp(name, "model-number"))
+                c += replace(data, len, "VM001D/A", REAL_MAC[i].model_number);
+            else
+                c += replace(data, len, "virtual machine for ARM-v8.4 with Apple Silicon extensions",
+                             REAL_MAC[i].description);
         }
-    return 0;
+    }
+    return c;
 }
 
 /* One mismatch is worth the whole story: the slot's real size and value say
@@ -120,7 +177,8 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
             else if (want_name[0] && !strcmp(name, "product-name"))
                 *changed += replace(p + off, size, STOCK_NAME, want_name);
             else if (!strcmp(name, "vmm-present"))
-                *changed += zero_value(p + off, size);
+                *changed += zero_vmm(p + off, size);
+            *changed += vm_strings(name, p + off, size);
         }
         off += (size + 3) & ~3u;
     }
@@ -179,18 +237,21 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             if (r) changed += r;
             else mismatch("product-name", data, len, STOCK_NAME, want_name);
         } else if (!strcmp(pname, "vmm-present")) {
-            changed += zero_value(data, len);
+            changed += zero_vmm(data, len);
         }
+        changed += vm_strings(pname, data, len);
     }
     return changed;
 }
 
 int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id) {
+    wait_thread_done(); /* never re-point ram under a thread that still reads the old one */
     ram = r;
     ram_size = size;
     ram_base = base;
     want_name[0] = want_model[0] = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = 0;
+    vmm_logged = 0;
     final_off = final_len = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
@@ -434,23 +495,33 @@ void hv_dt_fixup_poll(void) {
 
 static void *scan_thread(void *arg) {
     (void)arg;
-    while (active) {
+    while (atomic_load(&active)) {
         hv_dt_fixup_poll();
         usleep(1000);
     }
+    atomic_store(&scan_busy, 0);
     return NULL;
 }
 
+/* Wait until no scan thread is reading ram any more. */
+static void wait_thread_done(void) {
+    while (atomic_load(&scan_busy)) usleep(1000);
+}
+
 void hv_dt_fixup_run(void) {
+    wait_thread_done(); /* a previous thread may still be draining from an earlier boot */
     pthread_t t;
-    if (pthread_create(&t, NULL, scan_thread, NULL) == 0) pthread_detach(t);
+    atomic_store(&scan_busy, 1); /* before create: the thread may finish before we look */
+    if (pthread_create(&t, NULL, scan_thread, NULL) != 0) atomic_store(&scan_busy, 0);
+    else pthread_detach(t);
 }
 
 void hv_dt_fixup_stop(void) {
-    if (!active) return;
+    int was_active = atomic_exchange(&active, 0);
+    wait_thread_done();
+    if (!was_active) return;
     fprintf(stderr, "hengevm: device tree: the GPU drew after %llu passes (%llu tree magic seen, %llu valid, %llu name strings); %d string%s rewritten%s\n",
             (unsigned long long)passes, (unsigned long long)magic_seen, (unsigned long long)magic_valid,
             (unsigned long long)string_hits, total_changed, total_changed == 1 ? "" : "s",
             total_changed ? "" : ", the guest keeps its own name");
-    active = 0;
 }
