@@ -255,8 +255,9 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
                 *changed += replace(p + off, size, STOCK_NAME, want_name);
             else if (want_soc[0] && !strcmp(name, "product-soc-name"))
                 *changed += replace(p + off, size, STOCK_SOC, want_soc);
-            else if (!strcmp(name, "vmm-present"))
-                *changed += zero_vmm(p + off, size);
+            else if (!strcmp(name, "vmm-present")) {
+                if (!getenv("HV_VMM_KEEP")) *changed += zero_vmm(p + off, size);
+            }
             *changed += vm_strings(name, p + off, size);
         }
         off += (size + 3) & ~3u;
@@ -445,7 +446,11 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             if (r) changed += r;
             else mismatch("product-soc-name", data, len, STOCK_SOC, want_soc);
         } else if (!strcmp(pname, "vmm-present")) {
-            changed += zero_vmm(data, len);
+            /* HV_VMM_KEEP leaves the VM marker in place: the activation
+               screen ("Failed to create activation request") only appeared
+               once the guest believed it was hardware; keep the marker to
+               skip the demand, and test the sign-in gate with it. */
+            if (!getenv("HV_VMM_KEEP")) changed += zero_vmm(data, len);
         }
         changed += vm_strings(pname, data, len);
     }
@@ -629,26 +634,53 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     const char *sep_compat = "iop-sep,ascwrap-v4";
     const char *nub_name = "iop-sep-nub";
     const char *nub_compat = "iop-nub,sep";
-    
+    /* The real hardware's sep node (ioreg on T6000) carries role/device_type
+       and an interrupt-parent; the nub carries the tz image sizes the
+       AppleSEPManager allocates its boot buffers from. Mirror them. */
+    const char *dev_type = "sep";
+    const char *role = "SEP";
+
     uint32_t sep_name_len = (uint32_t)strlen(sep_name) + 1;
     uint32_t sep_compat_len = (uint32_t)strlen(sep_compat) + 1;
     uint32_t iop_ver_len = 4;
     uint32_t reg_len = 16; /* two u64s */
-    uint32_t irq_len = 16; /* four u32s */
-    
+    uint32_t irq_len = 32; /* eight u32s: four level lines, two cells each (#interrupt-cells = 2) */
+    uint32_t dev_type_len = (uint32_t)strlen(dev_type) + 1;
+    uint32_t role_len = (uint32_t)strlen(role) + 1;
+
     uint32_t sep_props_size = PROP_HDR + ALIGN4(sep_name_len) +
                               PROP_HDR + ALIGN4(sep_compat_len) +
                               PROP_HDR + ALIGN4(0) + /* aarch64 empty */
                               PROP_HDR + ALIGN4(iop_ver_len) +
                               PROP_HDR + ALIGN4(reg_len) +
-                              PROP_HDR + ALIGN4(irq_len);
-    
+                              PROP_HDR + ALIGN4(irq_len) +
+                              PROP_HDR + ALIGN4(dev_type_len) +
+                              PROP_HDR + ALIGN4(role_len) +
+                              PROP_HDR + ALIGN4(4) + /* interrupt-parent */
+                              PROP_HDR + ALIGN4(4); /* AAPL,phandle */
+
     uint32_t nub_name_len = (uint32_t)strlen(nub_name) + 1;
     uint32_t nub_compat_len = (uint32_t)strlen(nub_compat) + 1;
-    uint32_t nub_props_size = PROP_HDR + ALIGN4(nub_name_len) + PROP_HDR + ALIGN4(nub_compat_len);
+    uint32_t nub_props_size = PROP_HDR + ALIGN4(nub_name_len) + PROP_HDR + ALIGN4(nub_compat_len) +
+                              4 * (PROP_HDR + ALIGN4(4)); /* tz0/tz1 sizes and their set flags */
     uint32_t nub_node_size = 8 + nub_props_size;
     uint32_t sep_node_size = 8 + sep_props_size + nub_node_size;
     
+    /* The GIC's phandle, copied raw from the gic node's own property: the
+       wrapper's interrupt-parent must carry the same bytes the siblings use
+       (the dump shows them little-endian, e.g. 0x39 00 00 00). */
+    uint8_t gic_ph[4] = {0x39, 0, 0, 0};
+    for (uint32_t i = 0; i < arm_io->nchild; i++) {
+        AdtNode *ch = arm_io->children[i];
+        const char *cn = adt_node_name(ch->data, ch->size);
+        if (cn && !strcmp(cn, "gic")) {
+            uint32_t vsz = 0;
+            const uint8_t *v = adt_prop_value(ch->data, ch->size, "AAPL,phandle", &vsz);
+            if (v && vsz >= 4) memcpy(gic_ph, v, 4);
+            break;
+        }
+    }
+
     /* Allocate buffer for the SEP node. */
     uint8_t *sep_buf = calloc(1, sep_node_size);
     if (!sep_buf) {
@@ -659,8 +691,8 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     
     uint8_t *p = sep_buf;
     
-    /* SEP node header: {u32 nprop=6, u32 nchild=1}. */
-    uint32_t sep_nprop = 6, sep_nchild = 1;
+    /* SEP node header: {u32 nprop=10, u32 nchild=1}. */
+    uint32_t sep_nprop = 10, sep_nchild = 1;
     memcpy(p, &sep_nprop, 4); p += 4;
     memcpy(p, &sep_nchild, 4); p += 4;
     
@@ -692,16 +724,41 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     memcpy(p, &pa, 8); p += 8;
     memcpy(p, &size, 8); p += 8;
     
-    /* Property: interrupts = <irq_base irq_base+1 irq_base+2 irq_base+3>. */
+    /* Property: interrupts, two cells per level line like the siblings. */
     memcpy(p, "interrupts", 9); memset(p + 9, 0, 23); p += 32;
     sz = irq_len; memcpy(p, &sz, 4); p += 4;
     for (uint32_t i = 0; i < 4; i++) {
-        uint32_t irq = irq_base + i;
+        uint32_t irq = irq_base + i, zero = 0;
         memcpy(p, &irq, 4); p += 4;
+        memcpy(p, &zero, 4); p += 4;
     }
-    
+
+    /* Property: device_type = "sep". */
+    memcpy(p, "device_type", 11); memset(p + 11, 0, 21); p += 32;
+    sz = dev_type_len; memcpy(p, &sz, 4); p += 4;
+    memcpy(p, dev_type, dev_type_len); p += dev_type_len;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+
+    /* Property: role = "SEP". */
+    memcpy(p, "role", 4); memset(p + 4, 0, 28); p += 32;
+    sz = role_len; memcpy(p, &sz, 4); p += 4;
+    memcpy(p, role, role_len); p += role_len;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+
+    /* Property: interrupt-parent = the gic's phandle, raw. */
+    memcpy(p, "interrupt-parent", 16); memset(p + 16, 0, 16); p += 32;
+    sz = 4; memcpy(p, &sz, 4); p += 4;
+    memcpy(p, gic_ph, 4); p += 4;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+
+    /* Property: AAPL,phandle = 0xf0, unique in the tree. */
+    memcpy(p, "AAPL,phandle", 12); memset(p + 12, 0, 20); p += 32;
+    sz = 4; memcpy(p, &sz, 4); p += 4;
+    uint32_t sep_ph = 0xf0; memcpy(p, &sep_ph, 4); p += 4;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+
     /* Child: iop-sep-nub node. */
-    uint32_t nub_nprop = 2, nub_nchild = 0;
+    uint32_t nub_nprop = 6, nub_nchild = 0;
     memcpy(p, &nub_nprop, 4); p += 4;
     memcpy(p, &nub_nchild, 4); p += 4;
     
@@ -716,6 +773,22 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     sz = nub_compat_len; memcpy(p, &sz, 4); p += 4;
     memcpy(p, nub_compat, nub_compat_len); p += nub_compat_len;
     while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+
+    /* The tz image sizes (real-hardware values): AppleSEPManager allocates
+       its sepOS boot buffers from these. */
+    static const struct { const char *name; uint32_t val; } nub_props[4] = {
+        {"tz0-size", 0x01db0000u}, {"tz1-size", 0x00800000u},
+        {"tz0-size-set", 1}, {"tz1-size-set", 0},
+    };
+    for (int i = 0; i < 4; i++) {
+        uint32_t nl = (uint32_t)strlen(nub_props[i].name);
+        memcpy(p, nub_props[i].name, nl);
+        memset(p + nl, 0, 32 - nl); p += 32;
+        sz = 4; memcpy(p, &sz, 4); p += 4;
+        uint32_t v = nub_props[i].val;
+        memcpy(p, &v, 4); p += 4;
+        while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
+    }
     
     /* Add the SEP node as a child of /arm-io. */
     AdtNode *sep_node = calloc(1, sizeof(AdtNode));
@@ -735,8 +808,8 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
         return 0;
     }
     /* Verify the parsed node has the expected structure. */
-    if (sep_node->nprop != 6 || sep_node->nchild != 1) {
-        fprintf(stderr, "hengevm: device tree: SEP injection failed: parsed node has %u props, %u children (expected 6, 1)\n",
+    if (sep_node->nprop != 10 || sep_node->nchild != 1) {
+        fprintf(stderr, "hengevm: device tree: SEP injection failed: parsed node has %u props, %u children (expected 10, 1)\n",
                 sep_node->nprop, sep_node->nchild);
         free(sep_buf);
         adt_free_node(sep_node); /* not linked into the tree yet */
@@ -791,7 +864,11 @@ static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t r
     
     fprintf(stderr, "hengevm: device tree: injected SEP node via rebuild (%llu -> %llu bytes)\n",
             (unsigned long long)avail, (unsigned long long)written);
-    
+
+    /* One-shot visibility proof: dump the rebuilt tree's /arm-io children,
+       so the field log shows the sep node exactly as the kernel will see it. */
+    if (getenv("HV_DT_DUMP_AFTER")) adt_dump_armio(root, written);
+
     free(new_tree);
     free(sep_buf);
     adt_free_node(tree); /* frees sep_node as a child of arm-io */
