@@ -27,6 +27,15 @@
       ],
       "versions": [
         {
+          "version": "0.3.3",
+          "buildVersion": "104",
+          "date": "2026-12-07T07:24:05Z",
+          "localizedDescription": "## Guest identity + restart and JIT fixes (patched build)\n- The guest Mac reports a realistic machine identity instead of the virtual machine's defaults: a generated serial, a real desktop model identifier, a matching product and chip name, and a NIC address with an Apple OUI. Apple's servers check the serial the machine reports; the VM's default serial 1234 is not a valid one, which is why Apple-account sign-in failed (upstream issues #42 and #228). With a plausible identity, sign-in has a chance to work - note Henge still does not emulate the Secure Enclave, so some accounts may still be rejected.\n- The device-tree scan thread is now stopped before the guest RAM is freed, which fixes the crash when restarting a Mac (#restart SIGSEGV).\n- The JIT region is sized to the room below the limit, and guest RAM retries at a smaller size instead of failing to boot on memory-tight devices.\n- The VM's vmm-present property and SKU stamps are rewritten in the device tree so the guest answers like bare metal.\n- The identity is generated once per Mac and kept (macOS keys its keychain and preferences to the serial). A Machine Identity section in the Mac's settings shows it.\n- Everything else is as in 0.3.1 and 0.3.0.\n\n## Installation\nSame as 0.3.0: SideStore, AltStore or LiveContainer import. Needs JIT, iOS 17 or later, an A14 or M1 chip or newer.",
+          "downloadURL": "https://github.com/Rocket9876/Henge/releases/download/guest-identity-0.3.3/Henge.ipa",
+          "size": 9657725,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.3.1",
           "buildVersion": "102",
           "date": "2026-12-06T17:59:04Z",
