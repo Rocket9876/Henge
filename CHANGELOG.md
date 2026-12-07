@@ -18,6 +18,13 @@ Every change keeps its original author in the git history.
   full SEP message log no longer needs a hand-made `henge-env.txt`. Verbose; on only while
   testing.
 
+### One-shot /arm-io device-tree dump
+- When boot_args names the final device tree, Henge logs the tree's `/arm-io` children once:
+  every child's `interrupts`, `interrupt-parent`, `device_type` and `compatible` — the
+  interrupt numbers the firmware itself gives the guest's devices. Field ground truth for the
+  SEP node's IRQ encoding (0x13..0x16), inferred from mainline QEMU and jprx's dt_fixup
+  until now; the dump shows whether the guest's tree agrees.
+
 ### The chip name is no longer "Apple M1 (Virtual)"
 - The device-tree fixup rewrites `/product/product-soc-name` to the guest's chip name
   ("Apple M1" for the iMac21,1 identity) too. About This Mac read it as its Chip line —
