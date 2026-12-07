@@ -15,6 +15,7 @@ struct SettingsView: View {
     @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
     @AppStorage(EngineTuning.superblocksKey) private var superblocks = false
     @AppStorage(EngineTuning.sepKey) private var sep = true
+    @AppStorage(EngineTuning.sepLogKey) private var sepLog = false
     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
@@ -127,7 +128,8 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Secure Enclave") {
                     Toggle("Emulate the Secure Enclave (SEP)", isOn: $sep)
-                    Text("Gives the Mac a Secure Enclave: the keybag and the account sign-in get real answers instead of refusals. On by default; Henge sets HV_SEP itself, no henge-env.txt needed. Put HV_SEP_LOG=1 in henge-env.txt for a log of every SEP message. Changes apply the next time a Mac starts. Experimental.")
+                    Toggle("Log every SEP message", isOn: $sepLog)
+                    Text("Gives the Mac a Secure Enclave: the keybag and the account sign-in get real answers instead of refusals. On by default; Henge sets HV_SEP itself, no henge-env.txt needed. The log switch writes every SEP message to the log file for debugging — it is verbose, so turn it on only while testing. Changes apply the next time a Mac starts. Experimental.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

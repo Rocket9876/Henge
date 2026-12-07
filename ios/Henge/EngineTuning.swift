@@ -9,6 +9,7 @@ enum EngineTuning {
     static let wfiSpinKey = "henge.perf.wfiSpin"
     static let fastFlushKey = "henge.perf.fastFlush"
     static let sepKey = "henge.sep"
+    static let sepLogKey = "henge.sep.log"
 
     static let defaults: [String: String] = [
         // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
@@ -31,6 +32,8 @@ enum EngineTuning {
         // would not work — the engine tests for the variable, not its value —
         // so the Settings switch is the way off).
         if d.object(forKey: sepKey) as? Bool ?? true { env["HV_SEP"] = "1" } else { unsetenv("HV_SEP") }
+        // The SEP message log: off unless the Settings switch turns it on (HV_SEP_LOG, no henge-env.txt needed).
+        if d.bool(forKey: sepLogKey) { env["HV_SEP_LOG"] = "1" } else { unsetenv("HV_SEP_LOG") }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).

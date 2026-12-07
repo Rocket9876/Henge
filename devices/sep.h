@@ -78,6 +78,7 @@ typedef struct HvSep {
     HvGic *gic;
     int intid; /* the four mailbox lines: intid..intid+3 (inbox!=empty, inbox empty, outbox!=empty, outbox empty) */
     int log;
+    int noted_access, noted_frame, noted_refuse; /* the one-shot diagnostics go out once, log or no log */
     uint64_t cpu_control, a2i_control;
     int outbox_enabled, running, halted, started;
     int state; /* SEPROM state: 1 = ROM, 2 = TZ0 */

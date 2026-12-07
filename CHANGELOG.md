@@ -6,6 +6,19 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+## 0.3.7 (107)
+
+### SEP field diagnostics
+- Three one-shot diagnostic lines, written to the log file **without** `HV_SEP_LOG`:
+  the first AP access to a SEP register, the first message the guest sends to the SEP, and
+  the first refused request. Together they show whether the guest's SEP driver binds and
+  talks at all, and where its requests are refused — the sign-in timeout in 0.3.6 gave no
+  hint which of the two it was.
+- Settings > Secure Enclave gains a switch, *Log every SEP message* (`HV_SEP_LOG`), so the
+  full SEP message log no longer needs a hand-made `henge-env.txt`. Verbose; on only while
+  testing.
+- Bundle version bumped to 0.3.7 (107); the label showed 0.3.3 (104) since 0.3.3.
+
 ### The Secure Enclave is on by default
 - The SEP emulation (off by default until now) turns itself on: Settings > Secure Enclave
   carries a switch (on by default), and Henge sets `HV_SEP=1` itself, so testing a build no

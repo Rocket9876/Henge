@@ -320,6 +320,11 @@ static void sep_activate(HvSep *s) {
    traffic from the AP and unknown services stay silent, for the client's own
    timeout. */
 static void sep_refuse(HvSep *s, HvSepFrame f) {
+    if (!s->noted_refuse) {
+        s->noted_refuse = 1;
+        fprintf(stderr, "hengevm: sep: first refusal, service %u opcode %u (image %s)\n", f.service, f.opcode,
+                s->image_accepted ? "accepted" : "pending");
+    }
     if (!s->image_accepted) {
         if (f.service == HV_SEP_SVC_ROM) sep_push(s, (HvSepFrame){HV_SEP_SVC_ROM, f.tag, ROM_FAILURE, 0, f.opcode});
         else if (s->log)
@@ -472,6 +477,10 @@ static void sep_boot(HvSep *s, HvSepFrame f) {
 
 /* One message from the AP (asc.rs send -> firmware.receive). */
 static void sep_receive(HvSep *s, HvSepFrame f) {
+    if (!s->noted_frame) {
+        s->noted_frame = 1;
+        fprintf(stderr, "hengevm: sep: first message from the AP, service %u opcode %u\n", f.service, f.opcode);
+    }
     if (s->log)
         fprintf(stderr, "hengevm: sep: message service %u tag %u opcode %u param %u data %08llx\n", f.service, f.tag,
                 f.opcode, f.parameter, (unsigned long long)f.data);
@@ -1596,6 +1605,11 @@ static void sep_scrd(HvSep *s, HvSepFrame f) {
    Anything else is refused: a logged zero on reads, a no-op on writes. */
 static uint64_t sep_read(void *opaque, uint64_t off, unsigned size) {
     HvSep *s = opaque;
+    if (!s->noted_access) {
+        s->noted_access = 1;
+        fprintf(stderr, "hengevm: sep: first AP access, read of register +%llx (size %u)\n",
+                (unsigned long long)off, size);
+    }
     if (size == 4) {
         switch (off) {
         case CPU_CONTROL:
@@ -1652,6 +1666,11 @@ static uint64_t sep_read(void *opaque, uint64_t off, unsigned size) {
 
 static void sep_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvSep *s = opaque;
+    if (!s->noted_access) {
+        s->noted_access = 1;
+        fprintf(stderr, "hengevm: sep: first AP access, write of register +%llx = %llx (size %u)\n",
+                (unsigned long long)off, (unsigned long long)v, size);
+    }
     if (size == 4) {
         switch (off) {
         case CPU_CONTROL: {
