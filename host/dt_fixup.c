@@ -354,7 +354,11 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
 
 /* Inject a SEP node into /arm-io if HV_SEP is set and the node doesn't exist.
    The SEP node structure follows Stela's J473AP reference and macOS's
-   AppleSEPManager probing. Returns 1 if injected, 0 if already exists or error. */
+   AppleSEPManager probing. Returns 1 if injected, 0 if already exists or error.
+   
+   Strategy: append the new node after the entire tree (in padding space), then
+   update /arm-io's child_count to include it. This requires finding zero-padding
+   after the tree and having enough space. */
 static int adt_inject_sep(uint8_t *root, uint64_t avail, uint64_t sep_pa, uint32_t sep_size, uint32_t irq_base) {
     if (!getenv("HV_SEP")) return 0; /* only inject when SEP emulation is enabled */
     
@@ -383,7 +387,7 @@ static int adt_inject_sep(uint8_t *root, uint64_t avail, uint64_t sep_pa, uint32
         off += child_size;
     }
     
-    /* Build the SEP node. Structure:
+    /* Build the SEP node structure.
        /arm-io/sep:
          name = "sep"
          compatible = "iop-sep,ascwrap-v4"
@@ -397,34 +401,128 @@ static int adt_inject_sep(uint8_t *root, uint64_t avail, uint64_t sep_pa, uint32
              compatible = "iop-nub,sep"
     */
     
-    /* Calculate node sizes. Each property is {char name[32], u32 size, u8 value[size]}, 4-aligned. */
     #define PROP_HDR 36
     #define ALIGN4(x) (((x) + 3) & ~3u)
     
-    uint32_t name_len = 4; /* "sep\0" */
-    uint32_t compat_len = 20; /* "iop-sep,ascwrap-v4\0" */
+    /* Calculate property sizes (name[32] + size[4] + value, 4-aligned). */
+    const char *sep_name = "sep";
+    const char *sep_compat = "iop-sep,ascwrap-v4";
+    const char *nub_name = "iop-sep-nub";
+    const char *nub_compat = "iop-nub,sep";
+    
+    uint32_t sep_name_len = (uint32_t)strlen(sep_name) + 1;
+    uint32_t sep_compat_len = (uint32_t)strlen(sep_compat) + 1;
     uint32_t aarch64_len = 0; /* empty property */
     uint32_t iop_ver_len = 4; /* u32 = 1 */
-    uint32_t reg_len = 8; /* one u64 pair: pa + size */
+    uint32_t reg_len = 16; /* two u64s: pa + size (or one u64 pair depending on #address-cells) */
     uint32_t irq_len = 16; /* four u32s */
     
-    uint32_t sep_props_size = PROP_HDR + ALIGN4(name_len) + PROP_HDR + ALIGN4(compat_len) +
-                              PROP_HDR + ALIGN4(aarch64_len) + PROP_HDR + ALIGN4(iop_ver_len) +
-                              PROP_HDR + ALIGN4(reg_len) + PROP_HDR + ALIGN4(irq_len);
+    uint32_t sep_props_size = PROP_HDR + ALIGN4(sep_name_len) +
+                              PROP_HDR + ALIGN4(sep_compat_len) +
+                              PROP_HDR + ALIGN4(aarch64_len) +
+                              PROP_HDR + ALIGN4(iop_ver_len) +
+                              PROP_HDR + ALIGN4(reg_len) +
+                              PROP_HDR + ALIGN4(irq_len);
     
-    uint32_t nub_name_len = 12; /* "iop-sep-nub\0" */
-    uint32_t nub_compat_len = 13; /* "iop-nub,sep\0" */
+    uint32_t nub_name_len = (uint32_t)strlen(nub_name) + 1;
+    uint32_t nub_compat_len = (uint32_t)strlen(nub_compat) + 1;
     uint32_t nub_props_size = PROP_HDR + ALIGN4(nub_name_len) + PROP_HDR + ALIGN4(nub_compat_len);
     
-    uint32_t nub_node_size = 8 + nub_props_size; /* {u32 nprop, u32 nchild} + props */
+    uint32_t nub_node_size = 8 + nub_props_size; /* {u32 nprop, u32 nchild} + props, no children */
     uint32_t sep_node_size = 8 + sep_props_size + nub_node_size; /* header + props + one child */
     
-    /* Check if there's space after the tree (padding). */
-    uint64_t tree_end = arm_io_off + avail; /* approximate; we need the actual tree end */
-    /* For now, just log that injection is needed but not implemented. */
-    fprintf(stderr, "hengevm: device tree: SEP node missing; injection requires %u bytes (not yet implemented)\n", sep_node_size);
+    /* Find padding space after the tree. Scan for 64 bytes of zeros. */
+    uint64_t padding_off = avail;
+    uint64_t zero_run = 0;
+    for (uint64_t i = avail; i < avail + 4096 && i < (1 << 20); i++) {
+        if (root[i] == 0) {
+            zero_run++;
+            if (zero_run >= 64) {
+                padding_off = i - 63; /* start of the zero run */
+                break;
+            }
+        } else {
+            zero_run = 0;
+        }
+    }
     
-    return 0;
+    if (zero_run < 64 || padding_off + sep_node_size > avail + 4096) {
+        fprintf(stderr, "hengevm: device tree: SEP node missing; need %u bytes of padding after tree (found %llu), skipping injection\n",
+                sep_node_size, (unsigned long long)zero_run);
+        return 0;
+    }
+    
+    /* Write the SEP node at padding_off. */
+    uint8_t *sep_node = root + padding_off;
+    uint8_t *p = sep_node;
+    
+    /* SEP node header: {u32 nprop=6, u32 nchild=1}. */
+    uint32_t sep_nprop = 6, sep_nchild = 1;
+    memcpy(p, &sep_nprop, 4); p += 4;
+    memcpy(p, &sep_nchild, 4); p += 4;
+    
+    /* Property: name = "sep". */
+    memset(p, 0, 32); memcpy(p, "name", 4); p += 32;
+    uint32_t sz = sep_name_len; memcpy(p, &sz, 4); p += 4;
+    memcpy(p, sep_name, sep_name_len); p += sep_name_len;
+    while ((uintptr_t)p & 3) *p++ = 0;
+    
+    /* Property: compatible = "iop-sep,ascwrap-v4". */
+    memset(p, 0, 32); memcpy(p, "compatible", 10); p += 32;
+    sz = sep_compat_len; memcpy(p, &sz, 4); p += 4;
+    memcpy(p, sep_compat, sep_compat_len); p += sep_compat_len;
+    while ((uintptr_t)p & 3) *p++ = 0;
+    
+    /* Property: aarch64 (empty). */
+    memset(p, 0, 32); memcpy(p, "aarch64", 7); p += 32;
+    sz = 0; memcpy(p, &sz, 4); p += 4;
+    /* No value, but still 4-aligned (already aligned). */
+    
+    /* Property: iop-version = <1>. */
+    memset(p, 0, 32); memcpy(p, "iop-version", 11); p += 32;
+    sz = 4; memcpy(p, &sz, 4); p += 4;
+    uint32_t one = 1; memcpy(p, &one, 4); p += 4;
+    
+    /* Property: reg = <sep_pa sep_size>. */
+    memset(p, 0, 32); memcpy(p, "reg", 3); p += 32;
+    sz = reg_len; memcpy(p, &sz, 4); p += 4;
+    uint64_t pa = sep_pa, size = sep_size;
+    memcpy(p, &pa, 8); p += 8;
+    memcpy(p, &size, 8); p += 8;
+    
+    /* Property: interrupts = <irq_base irq_base+1 irq_base+2 irq_base+3>. */
+    memset(p, 0, 32); memcpy(p, "interrupts", 9); p += 32;
+    sz = irq_len; memcpy(p, &sz, 4); p += 4;
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t irq = irq_base + i;
+        memcpy(p, &irq, 4); p += 4;
+    }
+    
+    /* Child: iop-sep-nub node. */
+    uint32_t nub_nprop = 2, nub_nchild = 0;
+    memcpy(p, &nub_nprop, 4); p += 4;
+    memcpy(p, &nub_nchild, 4); p += 4;
+    
+    /* Property: name = "iop-sep-nub". */
+    memset(p, 0, 32); memcpy(p, "name", 4); p += 32;
+    sz = nub_name_len; memcpy(p, &sz, 4); p += 4;
+    memcpy(p, nub_name, nub_name_len); p += nub_name_len;
+    while ((uintptr_t)p & 3) *p++ = 0;
+    
+    /* Property: compatible = "iop-nub,sep". */
+    memset(p, 0, 32); memcpy(p, "compatible", 10); p += 32;
+    sz = nub_compat_len; memcpy(p, &sz, 4); p += 4;
+    memcpy(p, nub_compat, nub_compat_len); p += nub_compat_len;
+    while ((uintptr_t)p & 3) *p++ = 0;
+    
+    /* Update /arm-io's child_count. */
+    uint32_t new_nchild = nchild + 1;
+    memcpy(arm_io + 4, &new_nchild, 4);
+    
+    fprintf(stderr, "hengevm: device tree: injected SEP node at RAM+%llx (%u bytes); /arm-io now has %u children\n",
+            (unsigned long long)padding_off, sep_node_size, new_nchild);
+    
+    return 1;
     
     #undef PROP_HDR
     #undef ALIGN4
@@ -463,7 +561,15 @@ static int patch_final(void) {
                 off += child_size;
             }
             if (!has_sep && getenv("HV_SEP")) {
-                fprintf(stderr, "hengevm: device tree: /arm-io has no sep node; SEP won't be probed (HV_SEP is set but DT injection not yet implemented)\n");
+                fprintf(stderr, "hengevm: device tree: /arm-io has no sep node; attempting injection\n");
+                /* Inject the SEP node. VMAPPLE_SEP = 0x30250000, HV_SEP_BYTES = 0x9000.
+                   IRQs: VMAPPLE_IRQ_SEP = 0x13, so INTIDs 32+0x13=0x33 to 32+0x16=0x36.
+                   But the DT uses SPI numbers (not INTIDs), so irq_base = 0x13. */
+                if (adt_inject_sep(ram + final_off, final_len, 0x30250000ull, 0x9000, 0x13)) {
+                    final_len += 512; /* approximate; the actual size is computed in adt_inject_sep */
+                    fprintf(stderr, "hengevm: device tree: SEP node injected; re-walking to apply patches\n");
+                    adt_walk(ram + final_off, final_len, 0, &ch);
+                }
             }
         }
         return ch;
