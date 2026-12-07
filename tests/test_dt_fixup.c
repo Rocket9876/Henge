@@ -22,6 +22,11 @@ static void put32(uint8_t *p, uint32_t v) {
 static uint32_t get32(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
+/* The firmware plants little-endian ints (vmm-present = 1), and the ADT writer
+   below is little-endian too. */
+static uint32_t le32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
 
 static void b_reset(void) {
     memset(blob, 0, sizeof blob);
@@ -115,9 +120,41 @@ static void test_name_only(void) {
 static void test_too_long(void) {
     uint32_t len_off = 0;
     b_vmapple("Apple Virtual Machine 1", &len_off);
-    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "A name far too long for the slot", NULL) == 0); /* nothing fits: nothing to do */
-    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0);
+    /* The vmm-present watch is active even when the name does not fit. */
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, "A name far too long for the slot", NULL) == 1);
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* nothing fits: nothing to do */
     CHECK(memcmp(blob + len_off + 8, "Apple Virtual Machine 1", 24) == 0);
+}
+
+/* A raw property value, for the binary vmm-present the firmware plants. */
+static void b_prop_raw(const char *name, const uint8_t *value, uint32_t len) {
+    uint32_t nameoff = strpos, nn = (uint32_t)strlen(name) + 1;
+    memcpy(blob + stroff + strpos, name, nn);
+    strpos += nn;
+    put32(blob + spos, 3);
+    put32(blob + spos + 4, len);
+    put32(blob + spos + 8, nameoff);
+    memcpy(blob + spos + 12, value, len);
+    spos += 12 + ((len + 3) & ~3u);
+}
+
+/* The VM tell: hvg_sysctl.c answers kern.hv_vmm_present from IODTGetDefault
+   ("vmm-present"), so a planted 1 sends user space down the attestation path.
+   Zeroing the value makes the guest answer like bare metal. */
+static void test_vmm_present(void) {
+    b_reset();
+    b_begin("");
+    const uint8_t one[4] = {1, 0, 0, 0};
+    uint32_t value_off = spos + 12; /* the property header is 12 bytes */
+    b_prop_raw("vmm-present", one, 4);
+    b_prop("model", "VirtualMac2,1");
+    b_end();
+    b_finish();
+    CHECK(le32(blob + value_off) == 1); /* planted, before the patch */
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, NULL, NULL) == 1); /* the watch alone is enough */
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 1);
+    CHECK(le32(blob + value_off) == 0);
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* idempotent */
 }
 
 static void test_other_tree(void) {
@@ -156,7 +193,7 @@ static void test_scan(void) {
     CHECK(memmem(ram, size, "iPhone 17 Pro", 13));
     CHECK(memmem(ram, size, "iPhone18,1", 10));
     hv_dt_fixup_poll(); /* throttled: a no-op, and safe */
-    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 0);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1); /* the watch alone keeps it active */
     hv_dt_fixup_poll();
     free(ram);
 }
@@ -231,6 +268,7 @@ static void test_string_tree(void) {
    {char name[32], u32 size, value}. No magic. (m1n1 adt.py.) */
 static uint8_t adt[8192];
 static uint32_t apos;
+static uint32_t vmm_off; /* offset of the planted vmm-present value, for exact checks */
 static void a_u32(uint32_t v) {
     adt[apos] = (uint8_t)v;
     adt[apos + 1] = (uint8_t)(v >> 8);
@@ -249,10 +287,12 @@ static void a_prop(const char *name, const char *value, uint32_t size) {
 static void build_adt(void) {
     apos = 0;
     memset(adt, 0, sizeof adt);
-    a_u32(2); /* root: two properties */
+    a_u32(3); /* root: three properties */
     a_u32(1); /* one child */
     a_prop("model", "VirtualMac2,1\0", 14);
     a_prop("compatible", "VirtualMac2,1\0AppleVirtualPlatformARM\0", 38); /* must NOT change */
+    vmm_off = apos + 36; /* name[32] + size, then the value */
+    a_prop("vmm-present", "\x01\x00\x00\x00", 4); /* the VM tell: must go to zero */
     a_u32(1); /* product child: one property */
     a_u32(0);
     a_prop("product-name", "Apple Virtual Machine 1\0", 24);
@@ -260,8 +300,12 @@ static void build_adt(void) {
 
 static void test_adt(void) {
     build_adt();
+    /* Exact offsets: a whole-buffer search would also hit the child counts,
+       which are 1 too. */
+    CHECK(le32(adt + vmm_off) == 1); /* planted, before the patch */
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 18 Pro Max", "iPhone19,7") == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1); /* parses as an ADT, patches at once */
+    CHECK(le32(adt + vmm_off) == 0); /* the VM tell is gone */
     CHECK(memmem(adt, apos, "iPhone19,7", 10));            /* model rewritten */
     CHECK(memmem(adt, apos, "iPhone 18 Pro Max", 17));     /* product-name rewritten */
     CHECK(!memmem(adt, apos, "Apple Virtual Machine 1", 23));
@@ -284,6 +328,7 @@ int main(void) {
     test_string_fallback();
     test_string_tree();
     test_adt();
+    test_vmm_present();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_dt_fixup: all pass\n");
     return failures ? 1 : 0;

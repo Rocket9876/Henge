@@ -72,6 +72,20 @@ static int replace(uint8_t *data, uint32_t len, const char *stock, const char *w
     return 1;
 }
 
+/* The VM tell XNU reads back: bsd/kern/hvg_sysctl.c answers kern.hv_vmm_present
+   on arm64 from IODTGetDefault("vmm-present"), and user space (mobileactivationd
+   and Apple's attestation chain) takes the VM path when it reads 1. On bare metal
+   the property is absent and the read is 0, so zeroing the value here makes the
+   guest answer like a physical Mac. Idempotent: an all-zero slot changes nothing. */
+static int zero_value(uint8_t *data, uint32_t len) {
+    for (uint32_t i = 0; i < len; i++)
+        if (data[i]) {
+            memset(data, 0, len);
+            return 1;
+        }
+    return 0;
+}
+
 /* One mismatch is worth the whole story: the slot's real size and value say
    whether the firmware differs from what this expects. A value already rewritten
    is not a mismatch. */
@@ -105,6 +119,8 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
                 *changed += replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
                 *changed += replace(p + off, size, STOCK_NAME, want_name);
+            else if (!strcmp(name, "vmm-present"))
+                *changed += zero_value(p + off, size);
         }
         off += (size + 3) & ~3u;
     }
@@ -162,6 +178,8 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             int r = replace(data, len, STOCK_NAME, want_name);
             if (r) changed += r;
             else mismatch("product-name", data, len, STOCK_NAME, want_name);
+        } else if (!strcmp(pname, "vmm-present")) {
+            changed += zero_value(data, len);
         }
     }
     return changed;
@@ -188,12 +206,13 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
             fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the model slot; leaving it\n", model_id);
         else snprintf(want_model, sizeof want_model, "%s", model_id);
     }
-    active = want_name[0] || want_model[0];
-    if (active) {
-        started = now();
+    /* The vmm-present watch alone justifies the scan: it is the guest's VM tell,
+       independent of any identity string this run asks to rewrite. */
+    active = 1;
+    started = now();
+    if (want_name[0] || want_model[0])
         fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\")\n",
                 want_name[0] ? want_name : "-", want_model[0] ? want_model : "-");
-    }
     return active;
 }
 
