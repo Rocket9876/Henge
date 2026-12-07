@@ -36,6 +36,7 @@ static uint64_t tracked[8];
 static int ntracked;
 static uint64_t final_off, final_len; /* the tree boot_args names, once known */
 static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an FDT blob */
+static uint8_t *ba_len_slot; /* boot_args q-word holding the final tree's length, once known */
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
 
@@ -328,6 +329,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     active = total_changed = ntracked = have_final = final_adt = diag = 0;
     vmm_logged = 0;
     final_off = final_len = 0;
+    ba_len_slot = NULL;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
     started = last_pass = 0;
@@ -402,8 +404,10 @@ static void adt_free_node(AdtNode *node) {
     free(node);
 }
 
-/* Serialize an AdtNode tree into a buffer. Returns bytes written, 0 on error. */
-static uint64_t adt_serialize_node(AdtNode *node, uint8_t *buf, uint64_t avail) {
+/* Serialize an AdtNode tree into a buffer. Returns bytes written, 0 on error.
+   `base` is the node's own start in `buf`; padding aligns relative to it,
+   matching the ADT convention (node-relative 4-alignment). */
+static uint64_t adt_serialize_node(AdtNode *node, uint8_t *buf, uint8_t *base, uint64_t avail) {
     if (avail < 8) return 0;
     uint8_t *p = buf;
     
@@ -420,13 +424,13 @@ static uint64_t adt_serialize_node(AdtNode *node, uint8_t *buf, uint64_t avail) 
         if (p + 36 + size + 4 > buf + avail) return 0;
         memcpy(p, node->data + src_off, 36 + size);
         p += 36 + size;
-        while ((uintptr_t)p & 3) *p++ = 0;
+        while (((uint8_t *)p - base) & 3) *p++ = 0;
         src_off += 36 + ((size + 3) & ~3u);
     }
     
     /* Write children (recursive). */
     for (uint32_t i = 0; i < node->nchild; i++) {
-        uint64_t used = adt_serialize_node(node->children[i], p, buf + avail - p);
+        uint64_t used = adt_serialize_node(node->children[i], p, base, buf + avail - p);
         if (!used) return 0;
         p += used;
     }
@@ -434,8 +438,11 @@ static uint64_t adt_serialize_node(AdtNode *node, uint8_t *buf, uint64_t avail) 
     return p - buf;
 }
 
-/* Inject a SEP node into /arm-io using tree rebuild. Returns 1 if injected, 0 on error. */
-static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa, uint32_t sep_size, uint32_t irq_base) {
+/* Inject a SEP node into /arm-io using tree rebuild.
+   Returns the new tree size in bytes on success, 0 on error or no-op.
+   `room` is the bytes of RAM available at `root`; the rebuilt tree must fit. */
+static uint64_t adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t room,
+                                       uint64_t sep_pa, uint32_t sep_size, uint32_t irq_base) {
     if (!getenv("HV_SEP")) return 0;
     
     /* Parse the entire tree. */
@@ -521,13 +528,13 @@ static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa
     memcpy(p, "name", 4); memset(p + 4, 0, 28); p += 32;
     uint32_t sz = sep_name_len; memcpy(p, &sz, 4); p += 4;
     memcpy(p, sep_name, sep_name_len); p += sep_name_len;
-    while ((uintptr_t)p & 3) *p++ = 0;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
     
     /* Property: compatible = "iop-sep,ascwrap-v4". */
     memcpy(p, "compatible", 10); memset(p + 10, 0, 22); p += 32;
     sz = sep_compat_len; memcpy(p, &sz, 4); p += 4;
     memcpy(p, sep_compat, sep_compat_len); p += sep_compat_len;
-    while ((uintptr_t)p & 3) *p++ = 0;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
     
     /* Property: aarch64 (empty). */
     memcpy(p, "aarch64", 7); memset(p + 7, 0, 25); p += 32;
@@ -562,13 +569,13 @@ static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa
     memcpy(p, "name", 4); memset(p + 4, 0, 28); p += 32;
     sz = nub_name_len; memcpy(p, &sz, 4); p += 4;
     memcpy(p, nub_name, nub_name_len); p += nub_name_len;
-    while ((uintptr_t)p & 3) *p++ = 0;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
     
     /* Property: compatible = "iop-nub,sep". */
     memcpy(p, "compatible", 10); memset(p + 10, 0, 22); p += 32;
     sz = nub_compat_len; memcpy(p, &sz, 4); p += 4;
     memcpy(p, nub_compat, nub_compat_len); p += nub_compat_len;
-    while ((uintptr_t)p & 3) *p++ = 0;
+    while (((uint8_t *)p - sep_buf) & 3) *p++ = 0;
     
     /* Add the SEP node as a child of /arm-io. */
     AdtNode *sep_node = calloc(1, sizeof(AdtNode));
@@ -583,7 +590,7 @@ static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa
     if (!sep_parsed) {
         fprintf(stderr, "hengevm: device tree: SEP injection failed to parse built node\n");
         free(sep_buf);
-        free(sep_node);
+        adt_free_node(sep_node); /* not linked into the tree yet */
         adt_free_node(tree);
         return 0;
     }
@@ -592,7 +599,7 @@ static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa
         fprintf(stderr, "hengevm: device tree: SEP injection failed: parsed node has %u props, %u children (expected 6, 1)\n",
                 sep_node->nprop, sep_node->nchild);
         free(sep_buf);
-        free(sep_node);
+        adt_free_node(sep_node); /* not linked into the tree yet */
         adt_free_node(tree);
         return 0;
     }
@@ -602,7 +609,7 @@ static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa
     if (!new_children) {
         fprintf(stderr, "hengevm: device tree: SEP injection failed: realloc failed\n");
         free(sep_buf);
-        free(sep_node);
+        adt_free_node(sep_node); /* not linked into the tree yet */
         adt_free_node(tree);
         return 0;
     }
@@ -616,33 +623,40 @@ static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa
     if (!new_tree) {
         fprintf(stderr, "hengevm: device tree: SEP injection failed: out of memory\n");
         free(sep_buf);
-        adt_free_node(sep_node);
         adt_free_node(tree);
         return 0;
     }
     
-    uint64_t written = adt_serialize_node(tree, new_tree, new_size);
+    uint64_t written = adt_serialize_node(tree, new_tree, new_tree, new_size);
     if (!written) {
         fprintf(stderr, "hengevm: device tree: SEP injection failed to serialize\n");
         free(new_tree);
         free(sep_buf);
-        adt_free_node(sep_node);
+        adt_free_node(tree);
+        return 0;
+    }
+    if (written > room) {
+        fprintf(stderr, "hengevm: device tree: SEP injection failed: rebuilt tree (%llu bytes) exceeds room at tree (%llu bytes)\n",
+                (unsigned long long)written, (unsigned long long)room);
+        free(new_tree);
+        free(sep_buf);
         adt_free_node(tree);
         return 0;
     }
     
     /* Replace the old tree with the new one. */
     memcpy(root, new_tree, written);
+    uint64_t tail = room - written;
+    memset(root + written, 0, tail < 64 ? tail : 64); /* zero a little tail for safety */
     
     fprintf(stderr, "hengevm: device tree: injected SEP node via rebuild (%llu -> %llu bytes)\n",
             (unsigned long long)avail, (unsigned long long)written);
     
     free(new_tree);
     free(sep_buf);
-    adt_free_node(sep_node);
-    adt_free_node(tree);
+    adt_free_node(tree); /* frees sep_node as a child of arm-io */
     
-    return 1;
+    return written;
     
     #undef PROP_HDR
     #undef ALIGN4
@@ -681,14 +695,27 @@ static int patch_final(void) {
                 off += child_size;
             }
             if (!has_sep && getenv("HV_SEP")) {
-                fprintf(stderr, "hengevm: device tree: /arm-io has no sep node; attempting injection (rebuild)\n");
-                /* Inject the SEP node via tree rebuild. VMAPPLE_SEP = 0x30250000, HV_SEP_BYTES = 0x9000.
-                   IRQs: VMAPPLE_IRQ_SEP = 0x13 (SPI numbers, not INTIDs). */
-                if (adt_inject_sep_rebuild(ram + final_off, final_len, 0x30250000ull, 0x9000, 0x13)) {
-                    /* Re-walk to apply any pending patches to the new tree. */
-                    int dummy = 0;
-                    adt_walk(ram + final_off, final_len + 2048, 0, &dummy);
-                    fprintf(stderr, "hengevm: device tree: SEP node injected; re-walking to apply patches\n");
+                if (!ba_len_slot) {
+                    fprintf(stderr, "hengevm: device tree: /arm-io has no sep node; skipping injection "
+                            "(boot_args length slot unknown — tree was found by scan, not by boot_args; "
+                            "a rebuilt tree could be truncated by the kernel)\n");
+                } else {
+                    fprintf(stderr, "hengevm: device tree: /arm-io has no sep node; attempting injection (rebuild)\n");
+                    /* Inject the SEP node via tree rebuild. VMAPPLE_SEP = 0x30250000, HV_SEP_BYTES = 0x9000.
+                       IRQs: VMAPPLE_IRQ_SEP = 0x13 (SPI numbers, not INTIDs). */
+                    uint64_t written = adt_inject_sep_rebuild(ram + final_off, final_len,
+                                                              ram_size - final_off,
+                                                              0x30250000ull, 0x9000, 0x13);
+                    if (written) {
+                        final_len = written;
+                        /* Tell boot_args the tree grew, or the kernel reads a truncated tree. */
+                        uint64_t nl = written;
+                        memcpy(ba_len_slot, &nl, 8);
+                        fprintf(stderr, "hengevm: device tree: SEP node injected; boot_args tree length now %llu bytes; re-walking to apply patches\n",
+                                (unsigned long long)written);
+                        int dummy = 0;
+                        adt_walk(ram + final_off, final_len, 0, &dummy);
+                    }
                 }
             }
         }
@@ -786,7 +813,13 @@ static void find_boot_args_tree(void) {
             if (dt_pa < ram_base || dt_pa - ram_base + 40 > ram_size || dt_len < 40 || dt_len > (1u << 20) ||
                 dt_pa - ram_base + dt_len > ram_size) continue;
             uint64_t dt_off = dt_pa - ram_base;
-            if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) return;
+            if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) {
+                /* Remember which boot_args q-word holds the tree's length so a
+                   later rebuild (e.g. SEP node injection) can update it too.
+                   c==0: tree ptr q[12], len q[13]; c==1: tree ptr q[11], len q[12]. */
+                ba_len_slot = ram + off + (c == 0 ? 104 : 96);
+                return;
+            }
         }
     }
 }
