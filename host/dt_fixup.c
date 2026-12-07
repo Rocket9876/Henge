@@ -578,10 +578,24 @@ static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa
         adt_free_node(tree);
         return 0;
     }
-    sep_node->data = sep_buf;
-    sep_node->size = sep_node_size;
-    sep_node->nprop = 6;
-    sep_node->nchild = 0; /* We'll handle the nub child manually in serialization */
+    /* Parse the SEP node properly so the nub child is recognized by the serializer. */
+    uint64_t sep_parsed = adt_parse_node(sep_buf, sep_node_size, sep_node);
+    if (!sep_parsed) {
+        fprintf(stderr, "hengevm: device tree: SEP injection failed to parse built node\n");
+        free(sep_buf);
+        free(sep_node);
+        adt_free_node(tree);
+        return 0;
+    }
+    /* Verify the parsed node has the expected structure. */
+    if (sep_node->nprop != 6 || sep_node->nchild != 1) {
+        fprintf(stderr, "hengevm: device tree: SEP injection failed: parsed node has %u props, %u children (expected 6, 1)\n",
+                sep_node->nprop, sep_node->nchild);
+        free(sep_buf);
+        free(sep_node);
+        adt_free_node(tree);
+        return 0;
+    }
     
     /* Expand /arm-io's children array. */
     AdtNode **new_children = realloc(arm_io->children, (arm_io->nchild + 1) * sizeof(AdtNode *));
@@ -602,7 +616,7 @@ static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa
     if (!new_tree) {
         fprintf(stderr, "hengevm: device tree: SEP injection failed: out of memory\n");
         free(sep_buf);
-        free(sep_node);
+        adt_free_node(sep_node);
         adt_free_node(tree);
         return 0;
     }
@@ -612,7 +626,7 @@ static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa
         fprintf(stderr, "hengevm: device tree: SEP injection failed to serialize\n");
         free(new_tree);
         free(sep_buf);
-        free(sep_node);
+        adt_free_node(sep_node);
         adt_free_node(tree);
         return 0;
     }
@@ -625,7 +639,7 @@ static int adt_inject_sep_rebuild(uint8_t *root, uint64_t avail, uint64_t sep_pa
     
     free(new_tree);
     free(sep_buf);
-    free(sep_node);
+    adt_free_node(sep_node);
     adt_free_node(tree);
     
     return 1;
