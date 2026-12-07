@@ -14,7 +14,10 @@
    MACs, memory: the firmware's placeholders are sized for exactly that) and
    hands the same buffer to the kernel. While iBoot runs, this rewrites those
    strings in guest RAM the same way. Nothing on disk changes. The compatible
-   list keeps its platform string: driver matching reads it.
+   list keeps its platform string: driver matching reads it. The chip name
+   ("/product/product-soc-name", "Apple M1 (Virtual)") joins them: About This
+   Mac reads it as the Chip, an unknown string shows "Unknown", and a "(Virtual)"
+   chip is a VM tell in its own right.
 
    The window is iBoot's run: once the kernel has copied the tree into the
    IORegistry, editing the blob no longer reaches userspace. Two ways in: a
@@ -25,7 +28,8 @@
 /* Copies the strings (NULL or empty: leave that one alone). Returns 1 if there
    is anything to do. ram is the guest's RAM (ram_base its physical base, for
    reading boot_args pointers), which the scan reads and writes. */
-int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id);
+int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id,
+                      const char *soc_name);
 /* Start the background scan thread (does not stall the guest's CPU). */
 void hv_dt_fixup_run(void);
 /* One synchronous pass (tests; the thread calls this too). */

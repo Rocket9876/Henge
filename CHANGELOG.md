@@ -17,6 +17,13 @@ Every change keeps its original author in the git history.
 - Settings > Secure Enclave gains a switch, *Log every SEP message* (`HV_SEP_LOG`), so the
   full SEP message log no longer needs a hand-made `henge-env.txt`. Verbose; on only while
   testing.
+
+### The chip name is no longer "Apple M1 (Virtual)"
+- The device-tree fixup rewrites `/product/product-soc-name` to the guest's chip name
+  ("Apple M1" for the iMac21,1 identity) too. About This Mac read it as its Chip line —
+  an unknown string shows "Unknown" — and a "(Virtual)" chip name is a VM tell of its own,
+  like `vmm-present` was. Without an identity the stock value stays.
+
 - Bundle version bumped to 0.3.7 (107); the label showed 0.3.3 (104) since 0.3.3.
 
 ### The Secure Enclave is on by default

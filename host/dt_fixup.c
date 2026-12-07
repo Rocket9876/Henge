@@ -19,13 +19,14 @@
 
 #define STOCK_NAME "Apple Virtual Machine 1"
 #define STOCK_MODEL "VirtualMac2,1"
+#define STOCK_SOC "Apple M1 (Virtual)"
 #define SCAN_WINDOW (256ull << 20)
 #define SCAN_EVERY 0.05
 #define GIVE_UP 120.0
 
 static uint8_t *ram;
 static uint64_t ram_size, ram_base;
-static char want_name[32], want_model[32];
+static char want_name[32], want_model[32], want_soc[32];
 static _Atomic int active; /* the scan thread reads it; stop() clears it from the guest thread */
 static _Atomic int scan_busy; /* 1 while the scan thread runs; stop() waits for it to clear, so
                                  the RAM it scans is never freed under it (a restart tore the
@@ -252,6 +253,8 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
                 *changed += replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
                 *changed += replace(p + off, size, STOCK_NAME, want_name);
+            else if (want_soc[0] && !strcmp(name, "product-soc-name"))
+                *changed += replace(p + off, size, STOCK_SOC, want_soc);
             else if (!strcmp(name, "vmm-present"))
                 *changed += zero_vmm(p + off, size);
             *changed += vm_strings(name, p + off, size);
@@ -312,6 +315,10 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             int r = replace(data, len, STOCK_NAME, want_name);
             if (r) changed += r;
             else mismatch("product-name", data, len, STOCK_NAME, want_name);
+        } else if (depth == 2 && in_product && want_soc[0] && !strcmp(pname, "product-soc-name")) {
+            int r = replace(data, len, STOCK_SOC, want_soc);
+            if (r) changed += r;
+            else mismatch("product-soc-name", data, len, STOCK_SOC, want_soc);
         } else if (!strcmp(pname, "vmm-present")) {
             changed += zero_vmm(data, len);
         }
@@ -320,12 +327,13 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
     return changed;
 }
 
-int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id) {
+int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id,
+                      const char *soc_name) {
     wait_thread_done(); /* never re-point ram under a thread that still reads the old one */
     ram = r;
     ram_size = size;
     ram_base = base;
-    want_name[0] = want_model[0] = 0;
+    want_name[0] = want_model[0] = want_soc[0] = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = 0;
     vmm_logged = 0;
     final_off = final_len = 0;
@@ -344,13 +352,18 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
             fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the model slot; leaving it\n", model_id);
         else snprintf(want_model, sizeof want_model, "%s", model_id);
     }
+    if (soc_name && *soc_name) {
+        if (strlen(soc_name) > strlen(STOCK_SOC))
+            fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the chip-name slot; leaving it\n", soc_name);
+        else snprintf(want_soc, sizeof want_soc, "%s", soc_name);
+    }
     /* The vmm-present watch alone justifies the scan: it is the guest's VM tell,
        independent of any identity string this run asks to rewrite. */
     active = 1;
     started = now();
-    if (want_name[0] || want_model[0])
-        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\")\n",
-                want_name[0] ? want_name : "-", want_model[0] ? want_model : "-");
+    if (want_name[0] || want_model[0] || want_soc[0])
+        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\", chip \"%s\")\n",
+                want_name[0] ? want_name : "-", want_model[0] ? want_model : "-", want_soc[0] ? want_soc : "-");
     return active;
 }
 
