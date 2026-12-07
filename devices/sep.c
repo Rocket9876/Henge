@@ -1,4 +1,5 @@
 #include "sep.h"
+#include "sep_crypto.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,96 +182,6 @@ enum {
 #define SCRD_SET_LOGGING_LEVEL 10
 #define SCRD_SUPPORTED_VERSION 2
 #define SCRD_BAD_PARAMETER -3
-
-/* SHA-256, self-contained: the glue library is not linked into devices, and
-   the `sks` service must verify and re-seal its IPC digests. */
-static const uint32_t HV_SHA256_K[64] = {
-    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-    0x983e5152u, 0xa83176f3u, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-    0x27b70a85u, 0x2e1b2138u, 0x391c0cb3u, 0x5ed9ef34u, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u,
-    0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-};
-
-typedef struct {
-    uint32_t h[8];
-    uint64_t bits;
-    uint8_t buf[64];
-    size_t len;
-} HvSha256;
-
-static uint32_t hv_ror32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
-
-static void hv_sha256_block(HvSha256 *c, const uint8_t *p) {
-    uint32_t w[64], a, b, cc, d, e, f, g, h;
-    for (int i = 0; i < 16; i++)
-        w[i] = (uint32_t)p[i * 4] << 24 | (uint32_t)p[i * 4 + 1] << 16 | (uint32_t)p[i * 4 + 2] << 8 |
-               (uint32_t)p[i * 4 + 3];
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = hv_ror32(w[i - 15], 7) ^ hv_ror32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = hv_ror32(w[i - 2], 17) ^ hv_ror32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3];
-    e = c->h[4]; f = c->h[5]; g = c->h[6]; h = c->h[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t t1 = h + hv_ror32(e, 6) + hv_ror32(e, 11) + hv_ror32(e, 25) + ((e & f) ^ (~e & g)) + HV_SHA256_K[i] + w[i];
-        uint32_t t2 = hv_ror32(a, 2) + hv_ror32(a, 13) + hv_ror32(a, 22) + ((a & b) ^ (a & cc) ^ (b & cc));
-        h = g; g = f; f = e; e = d + t1; d = cc; cc = b; b = a; a = t1 + t2;
-    }
-    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
-    c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
-}
-
-static void hv_sha256_init(HvSha256 *c) {
-    static const uint32_t h0[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-                                   0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
-    memcpy(c->h, h0, sizeof h0);
-    c->bits = 0;
-    c->len = 0;
-}
-
-static void hv_sha256_update(HvSha256 *c, const uint8_t *p, size_t n) {
-    c->bits += (uint64_t)n * 8;
-    while (n) {
-        size_t take = 64 - c->len;
-        if (take > n) take = n;
-        memcpy(c->buf + c->len, p, take);
-        c->len += take;
-        p += take;
-        n -= take;
-        if (c->len == 64) {
-            hv_sha256_block(c, c->buf);
-            c->len = 0;
-        }
-    }
-}
-
-static void hv_sha256_final(HvSha256 *c, uint8_t out[32]) {
-    uint64_t bits = c->bits;
-    uint8_t pad = 0x80;
-    hv_sha256_update(c, &pad, 1); /* the bit count advances; the pad byte is what matters */
-    c->bits = bits;
-    pad = 0;
-    while (c->len != 56) hv_sha256_update(c, &pad, 1);
-    uint8_t lenbuf[8];
-    for (int i = 0; i < 8; i++) lenbuf[i] = (uint8_t)(bits >> (56 - 8 * i));
-    hv_sha256_update(c, lenbuf, 8);
-    for (int i = 0; i < 8; i++) {
-        out[i * 4] = (uint8_t)(c->h[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(c->h[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(c->h[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)c->h[i];
-    }
-}
-
-static void sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
-    HvSha256 c;
-    hv_sha256_init(&c);
-    hv_sha256_update(&c, data, len);
-    hv_sha256_final(&c, out);
-}
 
 /* The emulated SEP's machinery: the outbox, the interrupt lines, the SEPROM
    prefix, the shared-memory boot frame, the activation burst and the refusal
@@ -835,10 +746,11 @@ static size_t sk_device_state(uint8_t *out) {
 }
 
 /* The keystore service (keystore.rs serve): the startup trio, the device
-   state and the client termination. Everything else — system keys, keybags,
-   volume keys — needs provisioned machine roots this SEP does not have and
-   is refused; the ASC layer answers the refusal with the keystore's own
-   failure status. */
+   state, the client termination and PERFORM_OPERATION (0x22, the system
+   keys of sep_keys.c). Keybags and volume keys are still refused — the
+   guest disk carries no FileVault and no data-protection classes are in
+   play; the ASC layer answers the refusal with the keystore's own failure
+   status, exactly what a no-SEP guest sees for those commands. */
 static void sep_sks(HvSep *s, HvSepFrame f) {
     if (f.tag & SKS_REPLY_BIT) return; /* the AP's own replies: silence */
     if (f.parameter || (f.data & 0xffff)) {
@@ -847,7 +759,7 @@ static void sep_sks(HvSep *s, HvSepFrame f) {
     }
     uint8_t command = f.tag & 0x7f;
     if (command != SKS_GET_CAPABILITIES && command != SKS_SET_ENVIRONMENT && command != SKS_NULL_D_KEY &&
-        command != SKS_GET_DEVICE_STATE && command != SKS_CLIENT_TERMINATE) {
+        command != SKS_GET_DEVICE_STATE && command != SKS_CLIENT_TERMINATE && command != 0x22) {
         sep_refuse(s, f);
         return;
     }
@@ -872,17 +784,60 @@ static void sep_sks(HvSep *s, HvSepFrame f) {
         return;
     }
     uint8_t digest[32];
-    sha256(buf + SKS_VERSION_AT, len - SKS_VERSION_AT, digest);
+    sep_sha256(buf + SKS_VERSION_AT, len - SKS_VERSION_AT, digest);
     if (memcmp(digest, buf + 4, 16)) {
         sep_refuse(s, f);
         return;
     }
     uint32_t variant = le32(buf + body);
     SkFields fields = {buf, body + 4, len, 0};
-    uint8_t rf[128]; /* the reply's fields */
+    uint8_t rf[512]; /* the reply's fields (PERFORM_OPERATION can return large blobs) */
     size_t rfn = 0;
     int ok = 1;
-    if (command == SKS_GET_DEVICE_STATE) {
+    if (command == 0x22) {
+        /* PERFORM_OPERATION: system key operations (Stela's system_key.rs).
+           Fields: session(lword), handle(word), transport_operation(word), blob.
+           The blob is a DER SET of SEQUENCE { UTF8 key, value } pairs. */
+        if (variant != 0) ok = 0;
+        sk_lword(&fields); /* the session */
+        uint32_t handle = sk_word(&fields);
+        uint32_t transport_operation = sk_word(&fields);
+        size_t blobn;
+        const uint8_t *blob = sk_blob(&fields, &blobn);
+        if (!blob || !sk_end(&fields)) ok = 0;
+        if (ok) {
+            /* PUBLIC_HANDLE is u32::MAX; only operations 0 and 2 are allowed. */
+            if (handle != 0xffffffffu || (transport_operation != 0 && transport_operation != 2)) {
+                ok = 0;
+            }
+        }
+        if (ok && !s->roots_valid)
+            ok = 0; /* Stela: "SEP keystore requires provisioned machine roots" */
+        if (ok) {
+            /* The blob is the DER SET; sep_keys.c parses it and runs the
+               operation (sep_keys_operation covers Stela's operation() and
+               keys.perform()). The seed is this call's fresh entropy, exactly
+               what Stela's keystore hands to create. */
+            uint8_t seed[32];
+            sep_fill(seed, sizeof seed);
+            uint8_t result[SEP_KEYS_RESULT_MAX];
+            size_t rn;
+            if (sep_keys_operation(variant, transport_operation, s->system_key_root, blob, blobn,
+                                   seed, &s->keys, result, sizeof result, &rn))
+                ok = 0;
+            else {
+                /* keystore.rs serve: le32(result.len) || result, padded to 4. */
+                size_t total = 4 + rn;
+                rf[0] = (uint8_t)rn;
+                rf[1] = (uint8_t)(rn >> 8);
+                rf[2] = (uint8_t)(rn >> 16);
+                rf[3] = (uint8_t)(rn >> 24);
+                memcpy(rf + 4, result, rn);
+                memset(rf + total, 0, (4 - (total & 3)) & 3);
+                rfn = total + ((4 - (total & 3)) & 3);
+            }
+        }
+    } else if (command == SKS_GET_DEVICE_STATE) {
         sk_lword(&fields); /* the session */
         sk_word(&fields);  /* the handle, not interpreted */
         if (variant == 1) {
@@ -950,16 +905,17 @@ static void sep_sks(HvSep *s, HvSepFrame f) {
     }
     /* The reply: the request's length, header and variant, then the fields,
        with the digest recomputed over the reply. The prefix is at most 88
-       bytes and the fields at most 128, so the assembly is bounded. */
+       bytes; the fields are at most a 0x22 result (the length word, the
+       result and its padding), so the assembly is bounded. */
     size_t plen = body + 4;
-    uint8_t rep[88 + 128];
+    uint8_t rep[88 + SEP_KEYS_RESULT_MAX + 8];
     if (plen + rfn > sizeof rep) {
         sep_refuse(s, f);
         return;
     }
     memcpy(rep, buf, plen);
     memcpy(rep + plen, rf, rfn);
-    sha256(rep + SKS_VERSION_AT, plen + rfn - SKS_VERSION_AT, digest);
+    sep_sha256(rep + SKS_VERSION_AT, plen + rfn - SKS_VERSION_AT, digest);
     memcpy(rep + 4, digest, 16);
     uint8_t *out = sep_ool_write(s, SVC_SKS, plen + rfn);
     if (!out) {
@@ -1275,7 +1231,7 @@ static void sep_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
 
 /* ------------------------------------------------------------- lifecycle */
 
-HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid) {
+HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t ecid) {
     HvSep *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->m = m;
@@ -1285,6 +1241,13 @@ HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid) {
     s->state = 1;          /* SEPROM */
     s->acm_logging = 0x28; /* the credential manager's initial logging level */
     for (int i = 0; i < 4; i++) s->levels[i] = -1;
+    /* Provision the machine roots (sep_keys.c): Stela's roots are provisioned
+       per machine at the factory; Henge derives them from the ECID instead.
+       An ECID of zero cannot be provisioned and leaves the roots unvalidated,
+       which refuses 0x22 exactly like Stela's unprovisioned keystore. */
+    s->ecid = ecid;
+    if (sep_keys_provision(ecid, s->system_key_root) == 0)
+        s->roots_valid = 1;
     hv_machine_add_mmio(m, pa, HV_SEP_BYTES, s, sep_read, sep_write, "sep");
     sep_update_lines(s);
     if (s->log)

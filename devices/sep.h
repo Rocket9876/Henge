@@ -5,6 +5,7 @@
 
 #include "gicv3.h"
 #include "machine.h"
+#include "sep_keys.h"
 
 /* The Secure Enclave's ASC mailbox wrapper (`iop,ascwrap-v4`), emulated.
    Registers and message layout per Linux's rtkit-helper.c/apple-mailbox.c and
@@ -71,10 +72,17 @@ typedef struct HvSep {
     HvSepMsg outbox[64]; /* one activation burst pushes 106 + OS_ACTIVE + 10 advertisements */
     int outbox_head, outbox_count;
     int levels[4]; /* last reported interrupt line levels */
+    /* Provisioned machine roots for system keys (Stela's system_key.rs): */
+    uint8_t system_key_root[32];  /* the root secret, derived from ECID */
+    int roots_valid;              /* 1 when roots are provisioned */
+    uint64_t ecid;                /* the machine's ECID, used for root derivation */
+    /* Cached system keys (Stela's SystemKeys): */
+    SepKeysCache keys;
 } HvSep;
 
-/* Builds the wrapper at pa, driving the four level lines at intid..intid+3. */
-HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid);
+/* Builds the wrapper at pa, driving the four level lines at intid..intid+3.
+   The ecid parameter provisions the machine roots for system keys. */
+HvSep *hv_sep_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid, uint64_t ecid);
 /* Device work each tick (none: replies are computed on send, as Stela's
    fastest-permitted completion does within every AP latency budget). */
 void hv_sep_poll(HvSep *s);
