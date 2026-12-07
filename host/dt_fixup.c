@@ -270,6 +270,131 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
     return off;
 }
 
+/* Field ground truth, once per boot: log what the firmware's own tree says
+   about interrupts — the numbers the guest's devices fire on, whose controller
+   they name, and where the controller sits — so the SEP node's IRQ encoding is
+   checked against the tree itself instead of inferred from mainline QEMU and
+   jprx's dt_fixup. The log is the deliverable; nothing here edits the tree. */
+static int dt_dumped;
+static int dt_dump_count = -1; /* children logged; -1: not run / no /arm-io */
+
+int hv_dt_dump_count(void) { return dt_dump_count; }
+
+/* The value of a node's property `want`, or NULL; sets *out_size when found. */
+static const uint8_t *adt_prop_value(const uint8_t *p, uint64_t avail, const char *want, uint32_t *out_size) {
+    if (avail < 8) return NULL;
+    uint32_t nprop = le32(p);
+    if (nprop > 4096) return NULL;
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop; i++) {
+        if (off + 36 > avail) return NULL;
+        const char *pname = (const char *)(p + off);
+        uint32_t size = le32(p + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > avail - off) return NULL;
+        if (memchr(pname, 0, 32) && !strcmp(pname, want)) {
+            if (out_size) *out_size = size;
+            return p + off;
+        }
+        off += (size + 3) & ~3u;
+    }
+    return NULL;
+}
+
+static void dump_prop(const char *path, const char *pname, const uint8_t *v, uint32_t size) {
+    int str = size && v[0] >= 0x20 && v[0] < 0x7f; /* a string property */
+    fprintf(stderr, "hengevm: dt-dump: %s: %s = %u B:", path, pname, size);
+    uint32_t n = size < 32 ? size : 32;
+    for (uint32_t i = 0; i < n; i++) fprintf(stderr, " %02x", v[i]);
+    if (size > 32) fprintf(stderr, " ...");
+    if (!str && size && size % 4 == 0 && size <= 32) {
+        fputs(" le32:", stderr);
+        for (uint32_t i = 0; i < size; i += 4) fprintf(stderr, " %u", le32(v + i));
+    }
+    if (str) fprintf(stderr, " \"%.*s\"", (int)(size < 48 ? size : 48), (const char *)v);
+    fputc('\n', stderr);
+}
+
+/* The properties that answer the IRQ question: what number a device fires on,
+   whose controller it names, and what the controller counts cells in. */
+static const char *const DUMP_PROPS[] = {
+    "interrupts", "interrupt-parent", "device_type", "compatible", "reg",
+    "AAPL,phandle", "#interrupt-cells", "dma-channels", NULL
+};
+
+/* One level of children: name, counts, and the watched properties. `max`
+   bounds the log; each child's size is still walked to reach the next.
+   Returns how many children were logged. */
+static int dump_children(const uint8_t *node, uint64_t avail, const char *path, int max) {
+    uint32_t nprop = le32(node), nchild = le32(node + 4);
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop; i++) {
+        if (off + 36 > avail) return 0;
+        uint32_t size = le32(node + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > avail - off) return 0;
+        off += (size + 3) & ~3u;
+    }
+    int logged = 0;
+    for (uint32_t i = 0; i < nchild && (int)i < max; i++) {
+        if (off >= avail) break;
+        const char *cname = adt_node_name(node + off, avail - off);
+        char cpath[128];
+        snprintf(cpath, sizeof cpath, "%s/%s", path, cname ? cname : "?");
+        fprintf(stderr, "hengevm: dt-dump: %s: %u props, %u children\n",
+                cpath, le32(node + off), le32(node + off + 4));
+        for (int pi = 0; DUMP_PROPS[pi]; pi++) {
+            uint32_t vsz = 0;
+            const uint8_t *v = adt_prop_value(node + off, avail - off, DUMP_PROPS[pi], &vsz);
+            if (v) dump_prop(cpath, DUMP_PROPS[pi], v, vsz);
+        }
+        int ch = 0;
+        uint64_t csize = adt_walk((uint8_t *)(node + off), avail - off, 0, &ch);
+        if (!csize) break;
+        off += csize;
+        logged++;
+    }
+    return logged;
+}
+
+/* The whole dump: the root's children by name (where the controller sits),
+   then /arm-io's own interrupt properties and each of its children. */
+static void adt_dump_armio(uint8_t *root, uint64_t avail) {
+    dt_dump_count = -1;
+    uint32_t rnprop = le32(root), rnchild = le32(root + 4);
+    fprintf(stderr, "hengevm: dt-dump: root: %u props, %u children\n", rnprop, rnchild);
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < rnprop; i++) {
+        if (off + 36 > avail) return;
+        uint32_t size = le32(root + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > avail - off) return;
+        off += (size + 3) & ~3u;
+    }
+    for (uint32_t i = 0; i < rnchild && i < 64; i++) {
+        if (off >= avail) break;
+        const char *cname = adt_node_name(root + off, avail - off);
+        fprintf(stderr, "hengevm: dt-dump: /%s\n", cname ? cname : "?");
+        int ch = 0;
+        uint64_t csize = adt_walk(root + off, avail - off, 0, &ch);
+        if (!csize) break;
+        off += csize;
+    }
+    uint64_t armio_off = 0;
+    uint8_t *arm_io = adt_find_path(root, avail, "/arm-io", &armio_off);
+    if (!arm_io) {
+        fprintf(stderr, "hengevm: dt-dump: no /arm-io in the tree\n");
+        return;
+    }
+    uint64_t armio_avail = avail - armio_off;
+    for (int pi = 0; DUMP_PROPS[pi]; pi++) {
+        uint32_t vsz = 0;
+        const uint8_t *v = adt_prop_value(arm_io, armio_avail, DUMP_PROPS[pi], &vsz);
+        if (v) dump_prop("/arm-io", DUMP_PROPS[pi], v, vsz);
+    }
+    dt_dump_count = dump_children(arm_io, armio_avail, "/arm-io", 64);
+}
+
 int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
     if (!is_dtb(b, avail)) return 0;
     uint32_t off_struct = be32(b + 8), off_strings = be32(b + 12);
@@ -336,6 +461,8 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     want_name[0] = want_model[0] = want_soc[0] = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = 0;
     vmm_logged = 0;
+    dt_dumped = 0;
+    dt_dump_count = -1;
     final_off = final_len = 0;
     ba_len_slot = NULL;
     passes = magic_seen = magic_valid = string_hits = 0;
@@ -760,6 +887,10 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
         fprintf(stderr, "hengevm: device tree (final) at RAM +%llx: rewrote %d string%s\n",
                 (unsigned long long)offset, n, n == 1 ? "" : "s");
         total_changed += n;
+    }
+    if (adt && !dt_dumped) { /* once per boot, before any SEP injection edits the tree */
+        dt_dumped = 1;
+        adt_dump_armio(b, len);
     }
     return 1;
 }

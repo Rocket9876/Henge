@@ -465,6 +465,67 @@ static void test_sep_injection(void) {
     free(ram);
 }
 
+/* The one-shot /arm-io dump: a tree with an interrupt controller and a UART,
+   the way the firmware's comes. The dump only logs — the tree must come out
+   byte-identical — and runs once per boot, not once per pass. */
+static uint8_t dumptest[16384];
+static uint32_t dump_len, dump_irq_off, dump_parent_off;
+static void build_dump_env(void) {
+    memset(dumptest, 0, sizeof dumptest);
+    uint8_t *t = dumptest;
+    uint32_t o = 0;
+    #define DPROP(nm, val, vl) do { \
+        memset(t + o, 0, 32); memcpy(t + o, nm, strlen(nm)); o += 32; \
+        uint32_t _s = (vl); memcpy(t + o, &_s, 4); o += 4; \
+        memcpy(t + o, val, (vl)); o += ((vl) + 3) & ~3u; \
+    } while (0)
+    uint32_t one = 1, zero = 0, two = 2, five = 5;
+    /* root: 1 prop (name), 1 child (arm-io) */
+    memcpy(t + o, &one, 4); memcpy(t + o + 4, &one, 4); o += 8;
+    DPROP("name", "root\0", 5);
+    /* arm-io: 2 props (name, interrupt-parent), 2 children (aic, uart0) */
+    memcpy(t + o, &two, 4); memcpy(t + o + 4, &two, 4); o += 8;
+    DPROP("name", "arm-io\0", 7);
+    uint32_t parent = 0x14;
+    dump_parent_off = o + 36; /* interrupt-parent's value lands here */
+    DPROP("interrupt-parent", (const char *)&parent, 4);
+    /* aic: 2 props, 0 children */
+    memcpy(t + o, &two, 4); memcpy(t + o + 4, &zero, 4); o += 8;
+    DPROP("name", "aic\0", 4);
+    DPROP("compatible", "apple,t8103-aic\0", 16);
+    /* uart0: 5 props, 0 children — the encoding under test */
+    memcpy(t + o, &five, 4); memcpy(t + o + 4, &zero, 4); o += 8;
+    DPROP("name", "uart0\0", 6);
+    DPROP("compatible", "uart-1,samsung\0", 15);
+    dump_irq_off = o + 36; /* interrupts' value lands here */
+    uint32_t irq = 1;
+    DPROP("interrupts", (const char *)&irq, 4);
+    DPROP("interrupt-parent", (const char *)&parent, 4);
+    DPROP("device_type", "uart\0", 5);
+    dump_len = o;
+    #undef DPROP
+}
+
+static void test_dt_dump(void) {
+    build_dump_env();
+    uint8_t snapshot[sizeof dumptest];
+    memcpy(snapshot, dumptest, dump_len);
+    CHECK(hv_dt_fixup_start(dumptest, sizeof dumptest, 0, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_dump_count() == -1);           /* not run yet */
+    CHECK(hv_dt_fixup_tree(0, dump_len) == 1); /* the dump runs here, once */
+    CHECK(hv_dt_dump_count() == 2);            /* aic and uart0 both reached */
+    CHECK(memcmp(dumptest, snapshot, dump_len) == 0); /* the dump only logs */
+    CHECK(le32(dumptest + dump_irq_off) == 1);        /* uart0's number survives */
+    CHECK(le32(dumptest + dump_parent_off) == 0x14);  /* ...and its parent */
+    CHECK(hv_dt_fixup_tree(0, dump_len) == 1);        /* already held: no second dump */
+    hv_dt_fixup_stop();
+    CHECK(hv_dt_fixup_start(dumptest, sizeof dumptest, 0, NULL, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, dump_len) == 1);        /* a new boot dumps again */
+    CHECK(hv_dt_dump_count() == 2);
+    CHECK(memcmp(dumptest, snapshot, dump_len) == 0);
+    hv_dt_fixup_stop();
+}
+
 int main(void) {
     test_both();
     test_soc_name();
@@ -481,6 +542,7 @@ int main(void) {
     test_vmm_present();
     test_vm_strings();
     test_sep_injection();
+    test_dt_dump();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_dt_fixup: all pass\n");
     return failures ? 1 : 0;

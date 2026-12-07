@@ -43,5 +43,8 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len);
 void hv_dt_fixup_stop(void);
 /* Rewrites one blob in place; returns how many strings changed. (Also tests.) */
 int hv_dt_fixup_blob(uint8_t *blob, uint64_t avail);
+/* How many /arm-io children the one-shot dump logged on the most recent boot,
+   or -1 if it has not run (yet) or the tree has no /arm-io. (Also tests.) */
+int hv_dt_dump_count(void);
 
 #endif
