@@ -2,7 +2,9 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -158,8 +160,81 @@ static void mismatch(const char *prop, const uint8_t *data, uint32_t len, const 
 /* Apple's ADT (m1n1 proxyclient/m1n1/adt.py): no magic. A node is {u32 prop_count,
    u32 child_count, prop_count properties, child_count child nodes}; a property is
    {char name[32], u32 size, u8 value[size & 0x7fffffff]}, each property 4-aligned.
-   Patch identity properties by name and stock value — "model" by name leaves the
-   "compatible" array (driver matching) alone. Returns bytes consumed, 0 on error. */
+   Node names are stored as a property named "name". Patch identity properties by
+   name and stock value — "model" by name leaves the "compatible" array (driver
+   matching) alone. Returns bytes consumed, 0 on error. */
+
+/* Read a node's name from its "name" property. Returns pointer to the name or NULL. */
+static const char *adt_node_name(const uint8_t *p, uint64_t avail) {
+    if (avail < 8) return NULL;
+    uint32_t nprop = le32(p);
+    if (nprop > 4096) return NULL;
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop; i++) {
+        if (off + 36 > avail) return NULL;
+        const char *pname = (const char *)(p + off);
+        uint32_t size = le32(p + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > avail - off) return NULL;
+        if (memchr(pname, 0, 32) && !strcmp(pname, "name"))
+            return (const char *)(p + off);
+        off += (size + 3) & ~3u;
+    }
+    return NULL;
+}
+
+/* Find a node by path (e.g., "/arm-io"). Returns pointer to the node or NULL.
+   Also sets *out_off to the node's offset from the tree start. */
+static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed); /* forward decl */
+
+static uint8_t *adt_find_path(uint8_t *root, uint64_t avail, const char *path, uint64_t *out_off) {
+    if (!path || path[0] != '/') return NULL;
+    uint8_t *cur = root;
+    uint64_t cur_off = 0;
+    const char *p = path + 1; /* skip leading '/' */
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        uint32_t namelen = slash ? (uint32_t)(slash - p) : (uint32_t)strlen(p);
+        if (namelen > 31) return NULL;
+        char name[32];
+        memcpy(name, p, namelen);
+        name[namelen] = 0;
+        /* Walk children of cur to find one with this name */
+        if (cur_off + 8 > avail) return NULL;
+        uint32_t nprop = le32(cur), nchild = le32(cur + 4);
+        if (nprop > 4096 || nchild > 4096) return NULL;
+        uint64_t off = 8;
+        for (uint32_t i = 0; i < nprop; i++) {
+            if (off + 36 > avail) return NULL;
+            uint32_t size = le32(cur + off + 32) & 0x7fffffff;
+            off += 36;
+            if (size > avail - off) return NULL;
+            off += (size + 3) & ~3u;
+        }
+        int found = 0;
+        int dummy_changed = 0;
+        for (uint32_t i = 0; i < nchild; i++) {
+            if (cur_off + off >= avail) return NULL;
+            uint8_t *child = cur + off;
+            const char *cname = adt_node_name(child, avail - (cur_off + off));
+            if (cname && !strcmp(cname, name)) {
+                cur = child;
+                cur_off += off;
+                found = 1;
+                break;
+            }
+            /* Skip this child to find the next */
+            uint64_t child_size = adt_walk(child, avail - (cur_off + off), 0, &dummy_changed);
+            if (!child_size) return NULL;
+            off += child_size;
+        }
+        if (!found) return NULL;
+        p = slash ? slash + 1 : p + namelen;
+    }
+    if (out_off) *out_off = cur_off;
+    return cur;
+}
+
 static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
     if (depth > 64 || avail < 8) return 0;
     uint32_t nprop = le32(p), nchild = le32(p + 4);
@@ -277,11 +352,120 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     return active;
 }
 
+/* Inject a SEP node into /arm-io if HV_SEP is set and the node doesn't exist.
+   The SEP node structure follows Stela's J473AP reference and macOS's
+   AppleSEPManager probing. Returns 1 if injected, 0 if already exists or error. */
+static int adt_inject_sep(uint8_t *root, uint64_t avail, uint64_t sep_pa, uint32_t sep_size, uint32_t irq_base) {
+    if (!getenv("HV_SEP")) return 0; /* only inject when SEP emulation is enabled */
+    
+    uint64_t arm_io_off = 0;
+    uint8_t *arm_io = adt_find_path(root, avail, "/arm-io", &arm_io_off);
+    if (!arm_io) return 0; /* no /arm-io node */
+    
+    /* Check if /arm-io already has a "sep" child. */
+    uint32_t nprop = le32(arm_io), nchild = le32(arm_io + 4);
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop; i++) {
+        if (off + 36 > avail) return 0;
+        uint32_t size = le32(arm_io + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > avail - off) return 0;
+        off += (size + 3) & ~3u;
+    }
+    for (uint32_t i = 0; i < nchild; i++) {
+        if (off >= avail) return 0;
+        uint8_t *child = arm_io + off;
+        const char *cname = adt_node_name(child, avail - off);
+        if (cname && !strcmp(cname, "sep")) return 0; /* already exists */
+        int dummy = 0;
+        uint64_t child_size = adt_walk(child, avail - off, 0, &dummy);
+        if (!child_size) return 0;
+        off += child_size;
+    }
+    
+    /* Build the SEP node. Structure:
+       /arm-io/sep:
+         name = "sep"
+         compatible = "iop-sep,ascwrap-v4"
+         aarch64 (empty)
+         iop-version = <1>
+         reg = <sep_pa sep_size>  (one range for the ASC wrapper)
+         interrupts = <irq_base irq_base+1 irq_base+2 irq_base+3>
+         children:
+           iop-sep-nub:
+             name = "iop-sep-nub"
+             compatible = "iop-nub,sep"
+    */
+    
+    /* Calculate node sizes. Each property is {char name[32], u32 size, u8 value[size]}, 4-aligned. */
+    #define PROP_HDR 36
+    #define ALIGN4(x) (((x) + 3) & ~3u)
+    
+    uint32_t name_len = 4; /* "sep\0" */
+    uint32_t compat_len = 20; /* "iop-sep,ascwrap-v4\0" */
+    uint32_t aarch64_len = 0; /* empty property */
+    uint32_t iop_ver_len = 4; /* u32 = 1 */
+    uint32_t reg_len = 8; /* one u64 pair: pa + size */
+    uint32_t irq_len = 16; /* four u32s */
+    
+    uint32_t sep_props_size = PROP_HDR + ALIGN4(name_len) + PROP_HDR + ALIGN4(compat_len) +
+                              PROP_HDR + ALIGN4(aarch64_len) + PROP_HDR + ALIGN4(iop_ver_len) +
+                              PROP_HDR + ALIGN4(reg_len) + PROP_HDR + ALIGN4(irq_len);
+    
+    uint32_t nub_name_len = 12; /* "iop-sep-nub\0" */
+    uint32_t nub_compat_len = 13; /* "iop-nub,sep\0" */
+    uint32_t nub_props_size = PROP_HDR + ALIGN4(nub_name_len) + PROP_HDR + ALIGN4(nub_compat_len);
+    
+    uint32_t nub_node_size = 8 + nub_props_size; /* {u32 nprop, u32 nchild} + props */
+    uint32_t sep_node_size = 8 + sep_props_size + nub_node_size; /* header + props + one child */
+    
+    /* Check if there's space after the tree (padding). */
+    uint64_t tree_end = arm_io_off + avail; /* approximate; we need the actual tree end */
+    /* For now, just log that injection is needed but not implemented. */
+    fprintf(stderr, "hengevm: device tree: SEP node missing; injection requires %u bytes (not yet implemented)\n", sep_node_size);
+    
+    return 0;
+    
+    #undef PROP_HDR
+    #undef ALIGN4
+}
+
 /* Rewrite the held final tree in its own format. */
 static int patch_final(void) {
     if (final_adt) {
         int ch = 0;
         adt_walk(ram + final_off, final_len, 0, &ch);
+        /* Check for SEP node (needed for AppleSEPKeyStore to probe). */
+        uint8_t *arm_io = adt_find_path(ram + final_off, final_len, "/arm-io", NULL);
+        if (arm_io) {
+            /* Check if /arm-io has a "sep" child. */
+            uint32_t nprop = le32(arm_io), nchild = le32(arm_io + 4);
+            uint64_t off = 8;
+            for (uint32_t i = 0; i < nprop; i++) {
+                if (off + 36 > final_len) break;
+                uint32_t size = le32(arm_io + off + 32) & 0x7fffffff;
+                off += 36;
+                if (size > final_len - off) break;
+                off += (size + 3) & ~3u;
+            }
+            int has_sep = 0;
+            for (uint32_t i = 0; i < nchild; i++) {
+                if (off >= final_len) break;
+                uint8_t *child = arm_io + off;
+                const char *cname = adt_node_name(child, final_len - off);
+                if (cname && !strcmp(cname, "sep")) {
+                    has_sep = 1;
+                    break;
+                }
+                int dummy = 0;
+                uint64_t child_size = adt_walk(child, final_len - off, 0, &dummy);
+                if (!child_size) break;
+                off += child_size;
+            }
+            if (!has_sep && getenv("HV_SEP")) {
+                fprintf(stderr, "hengevm: device tree: /arm-io has no sep node; SEP won't be probed (HV_SEP is set but DT injection not yet implemented)\n");
+            }
+        }
         return ch;
     }
     return hv_dt_fixup_blob(ram + final_off, final_len);
